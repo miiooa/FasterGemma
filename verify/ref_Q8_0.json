@@ -1,0 +1,273 @@
+{
+  "label": "ref-llama-server",
+  "model_id": "/Users/mircea/GemmaExperiment/models/gemma-3-4b-it-Q8_0.gguf",
+  "tokenize": {
+    "short_plain": [
+      2,
+      818,
+      5279,
+      529,
+      7001,
+      563
+    ],
+    "punctuation_newlines": [
+      2,
+      9259,
+      236764,
+      1902,
+      236888,
+      108,
+      4539,
+      236743,
+      236800,
+      236787,
+      255968,
+      236775,
+      148758,
+      236775,
+      833,
+      236743,
+      236770,
+      236778,
+      236800,
+      236812,
+      236810,
+      2192,
+      33443,
+      236761
+    ],
+    "gemma3_chat_template": [
+      2,
+      105,
+      2364,
+      107,
+      3689,
+      563,
+      506,
+      5279,
+      529,
+      7001,
+      236881,
+      7323,
+      15148,
+      607,
+      886,
+      3658,
+      1186,
+      106,
+      107,
+      105,
+      4368,
+      107
+    ],
+    "sherlock_snippet": [
+      2,
+      2021,
+      104434,
+      48213,
+      1304,
+      563,
+      2462,
+      2222,
+      1437,
+      236779,
+      3875,
+      236761,
+      564,
+      735,
+      44903,
+      6827,
+      1515,
+      107,
+      109219,
+      1116,
+      1208,
+      1027,
+      1032,
+      1463,
+      236761,
+      799,
+      914,
+      6114,
+      1304,
+      103516,
+      507,
+      532,
+      107,
+      6936,
+      9056,
+      1090,
+      506,
+      3697,
+      529,
+      1116,
+      6043,
+      236761,
+      1030,
+      691,
+      711,
+      600,
+      668,
+      6345,
+      1027,
+      21543,
+      107,
+      31157,
+      531,
+      2765,
+      573,
+      72214,
+      93598,
+      236761,
+      2343,
+      19979,
+      236764,
+      532,
+      600,
+      886,
+      6412,
+      236764,
+      107,
+      37051,
+      159338,
+      1344,
+      531,
+      914,
+      7445,
+      236764,
+      18997,
+      840,
+      154019,
+      20433,
+      3666,
+      236761,
+      1293,
+      107,
+      9849,
+      236764,
+      564,
+      1769,
+      625,
+      236764,
+      506,
+      1346,
+      4011,
+      28507,
+      532,
+      37497,
+      236743
+    ]
+  },
+  "short_completion": {
+    "text": " Paris.\n\nParis is a global center for art, fashion, gastronomy and culture. It is home to many famous landmarks, including the Eiffel Tower, the Louvre",
+    "usage": {
+      "completion_tokens": 32,
+      "prompt_tokens": 6,
+      "total_tokens": 38,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "elapsed_s": 0.4147,
+    "top_logprobs": {
+      " Paris": -0.2103312462568283,
+      " a": -3.8020594120025635,
+      ":": -3.870281457901001,
+      " the": -3.908010721206665,
+      " located": -4.419675827026367,
+      " **": -4.447611331939697,
+      " known": -4.7980122566223145,
+      " ": -4.818981170654297,
+      "...": -4.956480026245117,
+      "?": -5.048511981964111
+    }
+  },
+  "short_first_logprobs": {
+    "text": " Paris",
+    "usage": {
+      "completion_tokens": 1,
+      "prompt_tokens": 6,
+      "total_tokens": 7,
+      "prompt_tokens_details": {
+        "cached_tokens": 1
+      }
+    },
+    "elapsed_s": 0.0252,
+    "top_logprobs": {
+      " Paris": -0.21036052703857422,
+      " a": -3.80179500579834,
+      ":": -3.8701562881469727,
+      " the": -3.9076642990112305,
+      " located": -4.419554710388184,
+      " **": -4.447915077209473,
+      " known": -4.797821998596191,
+      " ": -4.819092750549316,
+      "...": -4.9558610916137695,
+      "?": -5.048525810241699
+    }
+  },
+  "chat_coherence": {
+    "text": "Paris",
+    "usage": {
+      "completion_tokens": 2,
+      "prompt_tokens": 22,
+      "total_tokens": 24,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "elapsed_s": 0.0728
+  },
+  "chat_structured": {
+    "text": "2, 3, 5, 7, 11\n",
+    "usage": {
+      "completion_tokens": 16,
+      "prompt_tokens": 23,
+      "total_tokens": 39,
+      "prompt_tokens_details": {
+        "cached_tokens": 1
+      }
+    },
+    "elapsed_s": 0.2298
+  },
+  "long_completion": {
+    "text": " the medical profession.\u201d\n\n\u201cYou are a marvel, Holmes,\u201d I said. \u201cA veritable marvel.\u201d\n\n\u201cI am a student of human nature, Watson",
+    "usage": {
+      "completion_tokens": 32,
+      "prompt_tokens": 1301,
+      "total_tokens": 1333,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "elapsed_s": 1.1436,
+    "top_logprobs": {
+      " the": -0.03331764414906502,
+      " your": -4.755603790283203,
+      " a": -5.083280563354492,
+      " my": -5.463510513305664,
+      " our": -6.18455696105957,
+      " that": -6.495647430419922,
+      " society": -6.6942853927612305,
+      " Mr": -6.791504859924316,
+      " his": -6.949435234069824,
+      " an": -7.016855239868164
+    }
+  },
+  "long_chat": {
+    "text": "Irene Adler",
+    "usage": {
+      "completion_tokens": 4,
+      "prompt_tokens": 1287,
+      "total_tokens": 1291,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "elapsed_s": 0.798
+  },
+  "custom_logits_short": null,
+  "model": "/Users/mircea/GemmaExperiment/models/gemma-3-4b-it-Q8_0.gguf",
+  "long_tokens": 1300,
+  "max_tokens": 32
+}

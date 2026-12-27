@@ -1,0 +1,25 @@
+# Python / uv local environment
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Downloaded models and third-party repos (restored via scripts/setup.sh)
+models/
+third_party/
+benchmarks/sherlock.txt
+
+# Compiled binaries and build artifacts
+**/gemma3_server
+**/metal_info
+*.o
+*.a
+*.so
+*.dylib
+*.metallib
+*.air
+
+# OS & temporary scratch files
+.DS_Store
+*.tmp
+*.log

@@ -1,0 +1,341 @@
+{
+  "name": "baseline_q8_0",
+  "model_label": "Metal Baseline (Q8_0)",
+  "detected_model": "google/gemma-3-4b-it-Q8_0",
+  "timestamp": "2026-12-25T22:32:02.014778+00:00",
+  "server_cmd": [
+    "engine/baseline/gemma3_server",
+    "--model",
+    "models/gemma-3-4b-it-Q8_0.gguf",
+    "--port",
+    "18080",
+    "--host",
+    "127.0.0.1",
+    "--ctx-size",
+    "8192"
+  ],
+  "config": {
+    "host": "127.0.0.1",
+    "port": 18080,
+    "tokenizer": "models/tokenizer",
+    "pp": [
+      512
+    ],
+    "tg": [
+      128
+    ],
+    "depth": [
+      0,
+      1024
+    ],
+    "runs": 1,
+    "warmup_runs": null,
+    "no_cache": false,
+    "exact_tg": false,
+    "skip_coherence": false
+  },
+  "startup_s": 0.269,
+  "wall_time_s": 81.351,
+  "returncode": 0,
+  "latency_ms": 0.4615556666370442,
+  "coherence": "PASS",
+  "coherence_detail": "Coherence test PASSED.",
+  "summary": {
+    "pp512": 69.75988815073349,
+    "pp512_std": 0.0,
+    "pp512_ttfr_ms": 7354.257750000215,
+    "pp512_est_ppt_ms": 7353.796194333579,
+    "pp512_e2e_ttft_ms": 7354.257750000215,
+    "tg128": 33.127396067060545,
+    "tg128_std": 0.0,
+    "tg128_pp512": 33.127396067060545,
+    "tg128_pp512_std": 0.0,
+    "tg128_peak": 35.0,
+    "tg128_pp512_peak": 35.0,
+    "d1024_pp512": 67.394009602457,
+    "d1024_pp512_std": 0.0,
+    "d1024_pp": 67.394009602457,
+    "d1024_pp_std": 0.0,
+    "d1024_pp512_ttfr_ms": 22806.642833000296,
+    "d1024_pp512_est_ppt_ms": 22806.18127733366,
+    "d1024_pp512_e2e_ttft_ms": 22806.642833000296,
+    "d1024_tg128": 22.74627697302909,
+    "d1024_tg128_std": 0.0,
+    "d1024_tg128_pp512": 22.74627697302909,
+    "d1024_tg": 22.74627697302909,
+    "d1024_tg_std": 0.0,
+    "d1024_tg128_pp512_peak": 23.0,
+    "ttfr_ms": 7354.257750000215,
+    "est_ppt_ms": 7353.796194333579,
+    "e2e_ttft_ms": 7354.257750000215
+  },
+  "tests": {
+    "pp512": {
+      "test_name": "pp512",
+      "prompt_size": 512,
+      "response_size": 128,
+      "context_size": 0,
+      "t_s": {
+        "mean": 69.75988815073349,
+        "std": 0.0,
+        "values": [
+          69.75988815073349
+        ]
+      },
+      "ttfr_ms": {
+        "mean": 7354.257750000215,
+        "std": 0.0,
+        "values": [
+          7354.257750000215
+        ]
+      },
+      "est_ppt_ms": {
+        "mean": 7353.796194333579,
+        "std": 0.0,
+        "values": [
+          7353.796194333579
+        ]
+      },
+      "e2e_ttft_ms": {
+        "mean": 7354.257750000215,
+        "std": 0.0,
+        "values": [
+          7354.257750000215
+        ]
+      }
+    },
+    "tg128_pp512": {
+      "test_name": "tg128",
+      "prompt_size": 512,
+      "response_size": 128,
+      "context_size": 0,
+      "t_s": {
+        "mean": 33.127396067060545,
+        "std": 0.0,
+        "values": [
+          33.127396067060545
+        ]
+      },
+      "peak_t_s": {
+        "mean": 35.0,
+        "std": 0.0,
+        "values": [
+          35.0
+        ]
+      }
+    },
+    "d1024_pp512": {
+      "test_name": "pp512 @ d1024",
+      "prompt_size": 512,
+      "response_size": 128,
+      "context_size": 1024,
+      "t_s": {
+        "mean": 67.394009602457,
+        "std": 0.0,
+        "values": [
+          67.394009602457
+        ]
+      },
+      "ttfr_ms": {
+        "mean": 22806.642833000296,
+        "std": 0.0,
+        "values": [
+          22806.642833000296
+        ]
+      },
+      "est_ppt_ms": {
+        "mean": 22806.18127733366,
+        "std": 0.0,
+        "values": [
+          22806.18127733366
+        ]
+      },
+      "e2e_ttft_ms": {
+        "mean": 22806.642833000296,
+        "std": 0.0,
+        "values": [
+          22806.642833000296
+        ]
+      }
+    },
+    "d1024_tg128_pp512": {
+      "test_name": "tg128 @ d1024",
+      "prompt_size": 512,
+      "response_size": 128,
+      "context_size": 1024,
+      "t_s": {
+        "mean": 22.74627697302909,
+        "std": 0.0,
+        "values": [
+          22.74627697302909
+        ]
+      },
+      "peak_t_s": {
+        "mean": 23.0,
+        "std": 0.0,
+        "values": [
+          23.0
+        ]
+      }
+    }
+  },
+  "raw_table": "| model | test | t/s | peak t/s | ttfr (ms) | est_ppt (ms) | e2e_ttft (ms) |\n|:---|---:|---:|---:|---:|---:|---:|\n| Metal Baseline (Q8_0) | pp512 | 69.76 \u00b1 0.00 |  | 7354.26 \u00b1 0.00 | 7353.80 \u00b1 0.00 | 7354.26 \u00b1 0.00 |\n| Metal Baseline (Q8_0) | tg128 | 33.13 \u00b1 0.00 | 35.00 \u00b1 0.00 |  |  |  |\n| Metal Baseline (Q8_0) | pp512 @ d1024 | 67.39 \u00b1 0.00 |  | 22806.64 \u00b1 0.00 | 22806.18 \u00b1 0.00 | 22806.64 \u00b1 0.00 |\n| Metal Baseline (Q8_0) | tg128 @ d1024 | 22.75 \u00b1 0.00 | 23.00 \u00b1 0.00 |  |  |  |",
+  "raw_stdout": "No model specified, attempting to auto-detect from endpoint...\nAuto-detected HF model: google/gemma-3-4b-it-Q8_0 (served as: google/gemma-3-4b-it-Q8_0)\nllama-benchy (0.4.1.dev1+ge9be34457)\nDate: 2026-12-25 14:30:41\nBenchmarking model: google/gemma-3-4b-it-Q8_0 at http://127.0.0.1:18080/v1\nConcurrency levels: [1]\nLoading text from cache: /Users/mircea/.cache/llama-benchy/cc6a0b5782734ee3b9069aa3b64cc62c.txt\nTotal tokens available in text corpus: 144040\nWarming up...\nWarmup (User only) complete. Delta: 8 tokens (Server: 29, Local: 21)\nWarmup (System+Probe) complete. Delta: 10 tokens (Server: 32, Local context: 21, Probe: 1)\n\nRunning coherence test...\nCoherence test PASSED.\nMeasuring latency using mode: api...\nAverage latency (api): 0.46 ms\nRunning test: pp=512, tg=128, depth=0, concurrency=1\n  Warmup 1/1 (batch size 1)...\n  Run 1/1 (batch size 1)...\nRunning test: pp=512, tg=128, depth=1024, concurrency=1\n  Warmup 1/1 (batch size 1)...\n  Run 1/1 (batch size 1)...\nSaving results to /var/folders/f6/h3tw23hs3kq7xqpttch87lpw0000gn/T/benchy_baseline_q8_0_2uykqn60.json in JSON format...\n\n\n\nllama-benchy (0.4.1.dev1+ge9be34457)\ndate: 2026-12-25 14:30:41 | latency mode: api\n",
+  "raw_stderr": "",
+  "benchy_json": {
+    "version": "0.4.1.dev1+ge9be34457",
+    "timestamp": "2026-12-25 22:32:01Z",
+    "latency_mode": "api",
+    "latency_ms": 0.4615556666370442,
+    "model": "google/gemma-3-4b-it-Q8_0",
+    "prefix_caching_enabled": false,
+    "max_concurrency": 1,
+    "benchmarks": [
+      {
+        "concurrency": 1,
+        "context_size": 0,
+        "prompt_size": 512,
+        "response_size": 128,
+        "is_context_prefill_phase": false,
+        "pp_throughput": {
+          "mean": 69.75988815073349,
+          "std": 0.0,
+          "values": [
+            69.75988815073349
+          ]
+        },
+        "pp_req_throughput": {
+          "mean": 69.75988815073349,
+          "std": 0.0,
+          "values": [
+            69.75988815073349
+          ]
+        },
+        "tg_throughput": {
+          "mean": 33.127396067060545,
+          "std": 0.0,
+          "values": [
+            33.127396067060545
+          ]
+        },
+        "tg_req_throughput": {
+          "mean": 33.127396067060545,
+          "std": 0.0,
+          "values": [
+            33.127396067060545
+          ]
+        },
+        "peak_throughput": {
+          "mean": 35.0,
+          "std": 0.0,
+          "values": [
+            35.0
+          ]
+        },
+        "peak_req_throughput": {
+          "mean": 35.0,
+          "std": 0.0,
+          "values": [
+            35.0
+          ]
+        },
+        "ttfr": {
+          "mean": 7354.257750000215,
+          "std": 0.0,
+          "values": [
+            7354.257750000215
+          ]
+        },
+        "est_ppt": {
+          "mean": 7353.796194333579,
+          "std": 0.0,
+          "values": [
+            7353.796194333579
+          ]
+        },
+        "e2e_ttft": {
+          "mean": 7354.257750000215,
+          "std": 0.0,
+          "values": [
+            7354.257750000215
+          ]
+        },
+        "throughput_over_time": null,
+        "requests_throughput_over_time": null
+      },
+      {
+        "concurrency": 1,
+        "context_size": 1024,
+        "prompt_size": 512,
+        "response_size": 128,
+        "is_context_prefill_phase": false,
+        "pp_throughput": {
+          "mean": 67.394009602457,
+          "std": 0.0,
+          "values": [
+            67.394009602457
+          ]
+        },
+        "pp_req_throughput": {
+          "mean": 67.394009602457,
+          "std": 0.0,
+          "values": [
+            67.394009602457
+          ]
+        },
+        "tg_throughput": {
+          "mean": 22.74627697302909,
+          "std": 0.0,
+          "values": [
+            22.74627697302909
+          ]
+        },
+        "tg_req_throughput": {
+          "mean": 22.74627697302909,
+          "std": 0.0,
+          "values": [
+            22.74627697302909
+          ]
+        },
+        "peak_throughput": {
+          "mean": 23.0,
+          "std": 0.0,
+          "values": [
+            23.0
+          ]
+        },
+        "peak_req_throughput": {
+          "mean": 23.0,
+          "std": 0.0,
+          "values": [
+            23.0
+          ]
+        },
+        "ttfr": {
+          "mean": 22806.642833000296,
+          "std": 0.0,
+          "values": [
+            22806.642833000296
+          ]
+        },
+        "est_ppt": {
+          "mean": 22806.18127733366,
+          "std": 0.0,
+          "values": [
+            22806.18127733366
+          ]
+        },
+        "e2e_ttft": {
+          "mean": 22806.642833000296,
+          "std": 0.0,
+          "values": [
+            22806.642833000296
+          ]
+        },
+        "throughput_over_time": null,
+        "requests_throughput_over_time": null
+      }
+    ]
+  },
+  "error": null
+}

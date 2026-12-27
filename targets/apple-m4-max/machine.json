@@ -1,0 +1,46 @@
+{
+  "target": "apple-m4-max",
+  "vendor": "Apple",
+  "chip": "Apple M4 Max",
+  "architecture": "arm64",
+  "os": "macOS 27.3.1",
+  "compiler": "AppleClang 21.0.0 (CommandLineTools, no Xcode / xcrun metal)",
+  "cpu": {
+    "total_cores": 16,
+    "performance_cores": 12,
+    "efficiency_cores": 4,
+    "extensions": [
+      "FEAT_SME",
+      "FEAT_SME2",
+      "FEAT_BF16",
+      "FEAT_I8MM",
+      "FEAT_DotProd",
+      "FEAT_FP16"
+    ],
+    "sme_max_svl_bytes": 64
+  },
+  "gpu": {
+    "name": "Apple M4 Max GPU",
+    "cores": 40,
+    "api": "Metal 3 (runtime MSL compilation via newLibraryWithSource)",
+    "family": "MTLGPUFamilyApple9",
+    "bfloat16": true,
+    "max_threadgroup_memory_bytes": 32768,
+    "recommended_max_working_set_bytes": 115448725504,
+    "max_buffer_length_bytes": 86586540032,
+    "residency_sets_available": true
+  },
+  "memory": {
+    "type": "Unified LPDDR5X",
+    "capacity_gb": 128,
+    "theoretical_bandwidth_gbps": 546,
+    "measured_peak_gemv_gbps": 535
+  },
+  "champion_engine": "targets/apple-m4-max/engine/champion",
+  "benchmark_report": "targets/apple-m4-max/BENCHMARK_REPORT.md",
+  "results_dir": "targets/apple-m4-max/results",
+  "reference_models": [
+    "gemma-3-4b-it-Q4_K_M.gguf",
+    "gemma-3-4b-it-Q8_0.gguf"
+  ]
+}

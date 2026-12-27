@@ -1,0 +1,371 @@
+{
+  "name": "iter1_gemv_simd32_q4_k_m",
+  "model_label": "Iter1 GEMV SIMD32 (Q4_K_M)",
+  "detected_model": "google/gemma-3-4b-it-Q4_K_M",
+  "timestamp": "2026-12-25T23:34:34.664590+00:00",
+  "server_cmd": [
+    "variants/iter1_gemv_simd32/gemma3_server",
+    "--model",
+    "models/gemma-3-4b-it-Q4_K_M.gguf",
+    "--port",
+    "18080",
+    "--host",
+    "127.0.0.1",
+    "--ctx-size",
+    "8192"
+  ],
+  "config": {
+    "host": "127.0.0.1",
+    "port": 18080,
+    "tokenizer": "models/tokenizer",
+    "pp": [
+      512
+    ],
+    "tg": [
+      128
+    ],
+    "depth": [
+      0,
+      1024
+    ],
+    "runs": 2,
+    "warmup_runs": null,
+    "no_cache": false,
+    "exact_tg": false,
+    "skip_coherence": false
+  },
+  "startup_s": 0.271,
+  "wall_time_s": 34.372,
+  "returncode": 0,
+  "latency_ms": 0.4474026663956465,
+  "coherence": "PASS",
+  "coherence_detail": "Coherence test PASSED.",
+  "summary": {
+    "pp512": 232.94762602099223,
+    "pp512_std": 0.30608844804444857,
+    "pp512_ttfr_ms": 2202.6629584997863,
+    "pp512_est_ppt_ms": 2202.2155558333907,
+    "pp512_e2e_ttft_ms": 2202.6629584997863,
+    "tg128": 131.75137934293264,
+    "tg128_std": 0.3414085598588059,
+    "tg128_pp512": 131.75137934293264,
+    "tg128_pp512_std": 0.3414085598588059,
+    "tg128_peak": 132.78879177870377,
+    "tg128_pp512_peak": 132.78879177870377,
+    "d1024_pp512": 227.17966933091816,
+    "d1024_pp512_std": 0.08841407396174361,
+    "d1024_pp": 227.17966933091816,
+    "d1024_pp_std": 0.08841407396174361,
+    "d1024_pp512_ttfr_ms": 6759.415062500011,
+    "d1024_pp512_est_ppt_ms": 6758.9676598336155,
+    "d1024_pp512_e2e_ttft_ms": 6759.415062500011,
+    "d1024_tg128": 123.92936262580653,
+    "d1024_tg128_std": 0.39061468479238215,
+    "d1024_tg128_pp512": 123.92936262580653,
+    "d1024_tg": 123.92936262580653,
+    "d1024_tg_std": 0.39061468479238215,
+    "d1024_tg128_pp512_peak": 124.5,
+    "ttfr_ms": 2202.6629584997863,
+    "est_ppt_ms": 2202.2155558333907,
+    "e2e_ttft_ms": 2202.6629584997863
+  },
+  "tests": {
+    "pp512": {
+      "test_name": "pp512",
+      "prompt_size": 512,
+      "response_size": 128,
+      "context_size": 0,
+      "t_s": {
+        "mean": 232.94762602099223,
+        "std": 0.30608844804444857,
+        "values": [
+          233.25371446903668,
+          232.64153757294778
+        ]
+      },
+      "ttfr_ms": {
+        "mean": 2202.6629584997863,
+        "std": 2.8936665003129747,
+        "values": [
+          2199.7692919994734,
+          2205.5566250000993
+        ]
+      },
+      "est_ppt_ms": {
+        "mean": 2202.2155558333907,
+        "std": 2.8936665003129747,
+        "values": [
+          2199.3218893330777,
+          2205.1092223337037
+        ]
+      },
+      "e2e_ttft_ms": {
+        "mean": 2202.6629584997863,
+        "std": 2.8936665003129747,
+        "values": [
+          2199.7692919994734,
+          2205.5566250000993
+        ]
+      }
+    },
+    "tg128_pp512": {
+      "test_name": "tg128",
+      "prompt_size": 512,
+      "response_size": 128,
+      "context_size": 0,
+      "t_s": {
+        "mean": 131.75137934293264,
+        "std": 0.3414085598588059,
+        "values": [
+          131.40997078307385,
+          132.09278790279146
+        ]
+      },
+      "peak_t_s": {
+        "mean": 132.78879177870377,
+        "std": 0.3440968162356626,
+        "values": [
+          132.4446949624681,
+          133.13288859493943
+        ]
+      }
+    },
+    "d1024_pp512": {
+      "test_name": "pp512 @ d1024",
+      "prompt_size": 512,
+      "response_size": 128,
+      "context_size": 1024,
+      "t_s": {
+        "mean": 227.17966933091816,
+        "std": 0.08841407396174361,
+        "values": [
+          227.26808340487992,
+          227.09125525695643
+        ]
+      },
+      "ttfr_ms": {
+        "mean": 6759.415062500011,
+        "std": 0.429562499448366,
+        "values": [
+          6758.985500000563,
+          6759.8446249994595
+        ]
+      },
+      "est_ppt_ms": {
+        "mean": 6758.9676598336155,
+        "std": 0.429562499448366,
+        "values": [
+          6758.538097334167,
+          6759.397222333064
+        ]
+      },
+      "e2e_ttft_ms": {
+        "mean": 6759.415062500011,
+        "std": 0.429562499448366,
+        "values": [
+          6758.985500000563,
+          6759.8446249994595
+        ]
+      }
+    },
+    "d1024_tg128_pp512": {
+      "test_name": "tg128 @ d1024",
+      "prompt_size": 512,
+      "response_size": 128,
+      "context_size": 1024,
+      "t_s": {
+        "mean": 123.92936262580653,
+        "std": 0.39061468479238215,
+        "values": [
+          124.31997731059892,
+          123.53874794101415
+        ]
+      },
+      "peak_t_s": {
+        "mean": 124.5,
+        "std": 0.5,
+        "values": [
+          125.0,
+          124.0
+        ]
+      }
+    }
+  },
+  "raw_table": "| model | test | t/s | peak t/s | ttfr (ms) | est_ppt (ms) | e2e_ttft (ms) |\n|:---|---:|---:|---:|---:|---:|---:|\n| Iter1 GEMV SIMD32 (Q4_K_M) | pp512 | 232.95 \u00b1 0.31 |  | 2202.66 \u00b1 2.89 | 2202.22 \u00b1 2.89 | 2202.66 \u00b1 2.89 |\n| Iter1 GEMV SIMD32 (Q4_K_M) | tg128 | 131.75 \u00b1 0.34 | 132.79 \u00b1 0.34 |  |  |  |\n| Iter1 GEMV SIMD32 (Q4_K_M) | pp512 @ d1024 | 227.18 \u00b1 0.09 |  | 6759.42 \u00b1 0.43 | 6758.97 \u00b1 0.43 | 6759.42 \u00b1 0.43 |\n| Iter1 GEMV SIMD32 (Q4_K_M) | tg128 @ d1024 | 123.93 \u00b1 0.39 | 124.50 \u00b1 0.50 |  |  |  |",
+  "raw_stdout": "No model specified, attempting to auto-detect from endpoint...\nAuto-detected HF model: google/gemma-3-4b-it-Q4_K_M (served as: google/gemma-3-4b-it-Q4_K_M)\nllama-benchy (0.4.1.dev1+ge9be34457)\nDate: 2026-12-25 15:34:00\nBenchmarking model: google/gemma-3-4b-it-Q4_K_M at http://127.0.0.1:18080/v1\nConcurrency levels: [1]\nLoading text from cache: /Users/mircea/.cache/llama-benchy/cc6a0b5782734ee3b9069aa3b64cc62c.txt\nTotal tokens available in text corpus: 144040\nWarming up...\nWarmup (User only) complete. Delta: 8 tokens (Server: 29, Local: 21)\nWarmup (System+Probe) complete. Delta: 10 tokens (Server: 32, Local context: 21, Probe: 1)\n\nRunning coherence test...\nCoherence test PASSED.\nMeasuring latency using mode: api...\nAverage latency (api): 0.45 ms\nRunning test: pp=512, tg=128, depth=0, concurrency=1\n  Warmup 1/1 (batch size 1)...\n  Run 1/2 (batch size 1)...\n  Run 2/2 (batch size 1)...\nRunning test: pp=512, tg=128, depth=1024, concurrency=1\n  Warmup 1/1 (batch size 1)...\n  Run 1/2 (batch size 1)...\n  Run 2/2 (batch size 1)...\nSaving results to /var/folders/f6/h3tw23hs3kq7xqpttch87lpw0000gn/T/benchy_iter1_gemv_simd32_q4_k_m_k0vu0rz2.json in JSON format...\n\n\n\nllama-benchy (0.4.1.dev1+ge9be34457)\ndate: 2026-12-25 15:34:00 | latency mode: api\n",
+  "raw_stderr": "",
+  "benchy_json": {
+    "version": "0.4.1.dev1+ge9be34457",
+    "timestamp": "2026-12-25 23:34:34Z",
+    "latency_mode": "api",
+    "latency_ms": 0.4474026663956465,
+    "model": "google/gemma-3-4b-it-Q4_K_M",
+    "prefix_caching_enabled": false,
+    "max_concurrency": 1,
+    "benchmarks": [
+      {
+        "concurrency": 1,
+        "context_size": 0,
+        "prompt_size": 512,
+        "response_size": 128,
+        "is_context_prefill_phase": false,
+        "pp_throughput": {
+          "mean": 232.94762602099223,
+          "std": 0.30608844804444857,
+          "values": [
+            233.25371446903668,
+            232.64153757294778
+          ]
+        },
+        "pp_req_throughput": {
+          "mean": 232.94762602099223,
+          "std": 0.30608844804444857,
+          "values": [
+            233.25371446903668,
+            232.64153757294778
+          ]
+        },
+        "tg_throughput": {
+          "mean": 131.75137934293264,
+          "std": 0.3414085598588059,
+          "values": [
+            131.40997078307385,
+            132.09278790279146
+          ]
+        },
+        "tg_req_throughput": {
+          "mean": 131.75137934293264,
+          "std": 0.3414085598588059,
+          "values": [
+            131.40997078307385,
+            132.09278790279146
+          ]
+        },
+        "peak_throughput": {
+          "mean": 132.78879177870377,
+          "std": 0.3440968162356626,
+          "values": [
+            132.4446949624681,
+            133.13288859493943
+          ]
+        },
+        "peak_req_throughput": {
+          "mean": 132.78879177870377,
+          "std": 0.3440968162356626,
+          "values": [
+            132.4446949624681,
+            133.13288859493943
+          ]
+        },
+        "ttfr": {
+          "mean": 2202.6629584997863,
+          "std": 2.8936665003129747,
+          "values": [
+            2199.7692919994734,
+            2205.5566250000993
+          ]
+        },
+        "est_ppt": {
+          "mean": 2202.2155558333907,
+          "std": 2.8936665003129747,
+          "values": [
+            2199.3218893330777,
+            2205.1092223337037
+          ]
+        },
+        "e2e_ttft": {
+          "mean": 2202.6629584997863,
+          "std": 2.8936665003129747,
+          "values": [
+            2199.7692919994734,
+            2205.5566250000993
+          ]
+        },
+        "throughput_over_time": null,
+        "requests_throughput_over_time": null
+      },
+      {
+        "concurrency": 1,
+        "context_size": 1024,
+        "prompt_size": 512,
+        "response_size": 128,
+        "is_context_prefill_phase": false,
+        "pp_throughput": {
+          "mean": 227.17966933091816,
+          "std": 0.08841407396174361,
+          "values": [
+            227.26808340487992,
+            227.09125525695643
+          ]
+        },
+        "pp_req_throughput": {
+          "mean": 227.17966933091816,
+          "std": 0.08841407396174361,
+          "values": [
+            227.26808340487992,
+            227.09125525695643
+          ]
+        },
+        "tg_throughput": {
+          "mean": 123.92936262580653,
+          "std": 0.39061468479238215,
+          "values": [
+            124.31997731059892,
+            123.53874794101415
+          ]
+        },
+        "tg_req_throughput": {
+          "mean": 123.92936262580653,
+          "std": 0.39061468479238215,
+          "values": [
+            124.31997731059892,
+            123.53874794101415
+          ]
+        },
+        "peak_throughput": {
+          "mean": 124.5,
+          "std": 0.5,
+          "values": [
+            125.0,
+            124.0
+          ]
+        },
+        "peak_req_throughput": {
+          "mean": 124.5,
+          "std": 0.5,
+          "values": [
+            125.0,
+            124.0
+          ]
+        },
+        "ttfr": {
+          "mean": 6759.415062500011,
+          "std": 0.429562499448366,
+          "values": [
+            6758.985500000563,
+            6759.8446249994595
+          ]
+        },
+        "est_ppt": {
+          "mean": 6758.9676598336155,
+          "std": 0.429562499448366,
+          "values": [
+            6758.538097334167,
+            6759.397222333064
+          ]
+        },
+        "e2e_ttft": {
+          "mean": 6759.415062500011,
+          "std": 0.429562499448366,
+          "values": [
+            6758.985500000563,
+            6759.8446249994595
+          ]
+        },
+        "throughput_over_time": null,
+        "requests_throughput_over_time": null
+      }
+    ]
+  },
+  "error": null
+}

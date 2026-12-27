@@ -1,0 +1,16 @@
+[project]
+name = "gemma-experiment"
+version = "0.1.0"
+description = "Local M4 Max Metal implementation and benchmark suite for Gemma 3 4B-IT"
+requires-python = ">=3.11"
+dependencies = [
+    "cmake",
+    "ninja",
+    "huggingface-hub",
+    "numpy",
+    "requests",
+    "transformers",
+    "sentencepiece",
+    "protobuf",
+    "llama-benchy @ git+https://github.com/eugr/llama-benchy",
+]

@@ -1,0 +1,205 @@
+{
+  "name": "llamacpp_cpu_kleidiai_q8_0",
+  "model_label": "llama.cpp CPU KleidiAI SME2 (Q8_0)",
+  "detected_model": "models/gemma-3-4b-it-Q8_0.gguf",
+  "timestamp": "2026-12-25T22:09:28.037458+00:00",
+  "server_cmd": [
+    "third_party/llama.cpp/build-kleidiai/bin/llama-server",
+    "-m",
+    "models/gemma-3-4b-it-Q8_0.gguf",
+    "-ngl",
+    "0",
+    "-c",
+    "8192",
+    "-t",
+    "12",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18080"
+  ],
+  "config": {
+    "host": "127.0.0.1",
+    "port": 18080,
+    "tokenizer": "models/tokenizer",
+    "pp": [
+      512
+    ],
+    "tg": [
+      64
+    ],
+    "depth": [
+      0
+    ],
+    "runs": 1,
+    "warmup_runs": null,
+    "no_cache": false,
+    "exact_tg": false,
+    "skip_coherence": false
+  },
+  "startup_s": 8.401,
+  "wall_time_s": 13.624,
+  "returncode": 0,
+  "latency_ms": 0.6103336663727532,
+  "coherence": "PASS",
+  "coherence_detail": "Coherence test PASSED.",
+  "summary": {
+    "pp512": 804.8044581692052,
+    "pp512_std": 0.0,
+    "pp512_ttfr_ms": 638.0322499999238,
+    "pp512_est_ppt_ms": 637.421916333551,
+    "pp512_e2e_ttft_ms": 638.0322499999238,
+    "tg64": 44.70176866995935,
+    "tg64_std": 0.0,
+    "tg64_pp512": 44.70176866995935,
+    "tg64_pp512_std": 0.0,
+    "tg64_peak": 45.0,
+    "tg64_pp512_peak": 45.0,
+    "ttfr_ms": 638.0322499999238,
+    "est_ppt_ms": 637.421916333551,
+    "e2e_ttft_ms": 638.0322499999238
+  },
+  "tests": {
+    "pp512": {
+      "test_name": "pp512",
+      "prompt_size": 512,
+      "response_size": 64,
+      "context_size": 0,
+      "t_s": {
+        "mean": 804.8044581692052,
+        "std": 0.0,
+        "values": [
+          804.8044581692052
+        ]
+      },
+      "ttfr_ms": {
+        "mean": 638.0322499999238,
+        "std": 0.0,
+        "values": [
+          638.0322499999238
+        ]
+      },
+      "est_ppt_ms": {
+        "mean": 637.421916333551,
+        "std": 0.0,
+        "values": [
+          637.421916333551
+        ]
+      },
+      "e2e_ttft_ms": {
+        "mean": 638.0322499999238,
+        "std": 0.0,
+        "values": [
+          638.0322499999238
+        ]
+      }
+    },
+    "tg64_pp512": {
+      "test_name": "tg64",
+      "prompt_size": 512,
+      "response_size": 64,
+      "context_size": 0,
+      "t_s": {
+        "mean": 44.70176866995935,
+        "std": 0.0,
+        "values": [
+          44.70176866995935
+        ]
+      },
+      "peak_t_s": {
+        "mean": 45.0,
+        "std": 0.0,
+        "values": [
+          45.0
+        ]
+      }
+    }
+  },
+  "raw_table": "| model | test | t/s | peak t/s | ttfr (ms) | est_ppt (ms) | e2e_ttft (ms) |\n|:---|---:|---:|---:|---:|---:|---:|\n| llama.cpp CPU KleidiAI SME2 (Q8_0) | pp512 | 804.80 \u00b1 0.00 |  | 638.03 \u00b1 0.00 | 637.42 \u00b1 0.00 | 638.03 \u00b1 0.00 |\n| llama.cpp CPU KleidiAI SME2 (Q8_0) | tg64 | 44.70 \u00b1 0.00 | 45.00 \u00b1 0.00 |  |  |  |",
+  "raw_stdout": "No model specified, attempting to auto-detect from endpoint...\nAuto-detected HF model: models/gemma-3-4b-it-Q8_0.gguf (served as: models/gemma-3-4b-it-Q8_0.gguf)\nllama-benchy (0.4.1.dev1+ge9be34457)\nDate: 2026-12-25 14:09:23\nBenchmarking model: models/gemma-3-4b-it-Q8_0.gguf at http://127.0.0.1:18080/v1\nConcurrency levels: [1]\nLoading text from cache: /Users/mircea/.cache/llama-benchy/cc6a0b5782734ee3b9069aa3b64cc62c.txt\nTotal tokens available in text corpus: 144040\nWarming up...\nWarmup (User only) complete. Delta: 8 tokens (Server: 29, Local: 21)\nWarmup (System+Probe) complete. Delta: 10 tokens (Server: 32, Local context: 21, Probe: 1)\n\nRunning coherence test...\nCoherence test PASSED.\nMeasuring latency using mode: api...\nAverage latency (api): 0.61 ms\nRunning test: pp=512, tg=64, depth=0, concurrency=1\n  Warmup 1/1 (batch size 1)...\n  No complete token_ids in response, using stream usage token count\n  Run 1/1 (batch size 1)...\nSaving results to /var/folders/f6/h3tw23hs3kq7xqpttch87lpw0000gn/T/benchy_llamacpp_cpu_kleidiai_q8_0_kjjqogsm.json in JSON format...\n\n\n\nllama-benchy (0.4.1.dev1+ge9be34457)\ndate: 2026-12-25 14:09:23 | latency mode: api\n",
+  "raw_stderr": "",
+  "benchy_json": {
+    "version": "0.4.1.dev1+ge9be34457",
+    "timestamp": "2026-12-25 22:09:27Z",
+    "latency_mode": "api",
+    "latency_ms": 0.6103336663727532,
+    "model": "models/gemma-3-4b-it-Q8_0.gguf",
+    "prefix_caching_enabled": false,
+    "max_concurrency": 1,
+    "benchmarks": [
+      {
+        "concurrency": 1,
+        "context_size": 0,
+        "prompt_size": 512,
+        "response_size": 64,
+        "is_context_prefill_phase": false,
+        "pp_throughput": {
+          "mean": 804.8044581692052,
+          "std": 0.0,
+          "values": [
+            804.8044581692052
+          ]
+        },
+        "pp_req_throughput": {
+          "mean": 804.8044581692052,
+          "std": 0.0,
+          "values": [
+            804.8044581692052
+          ]
+        },
+        "tg_throughput": {
+          "mean": 44.70176866995935,
+          "std": 0.0,
+          "values": [
+            44.70176866995935
+          ]
+        },
+        "tg_req_throughput": {
+          "mean": 44.70176866995935,
+          "std": 0.0,
+          "values": [
+            44.70176866995935
+          ]
+        },
+        "peak_throughput": {
+          "mean": 45.0,
+          "std": 0.0,
+          "values": [
+            45.0
+          ]
+        },
+        "peak_req_throughput": {
+          "mean": 45.0,
+          "std": 0.0,
+          "values": [
+            45.0
+          ]
+        },
+        "ttfr": {
+          "mean": 638.0322499999238,
+          "std": 0.0,
+          "values": [
+            638.0322499999238
+          ]
+        },
+        "est_ppt": {
+          "mean": 637.421916333551,
+          "std": 0.0,
+          "values": [
+            637.421916333551
+          ]
+        },
+        "e2e_ttft": {
+          "mean": 638.0322499999238,
+          "std": 0.0,
+          "values": [
+            638.0322499999238
+          ]
+        },
+        "throughput_over_time": null,
+        "requests_throughput_over_time": null
+      }
+    ]
+  },
+  "error": null
+}
