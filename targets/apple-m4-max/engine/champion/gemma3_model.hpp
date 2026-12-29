@@ -69,9 +69,21 @@ public:
                              int32_t forbid_eog0 = -1,
                              int32_t forbid_eog1 = -1);
 
+    // Async pipelined decode: submit GPU work immediately (returns without waiting)
+    // so CPU text decoding / SSE streaming overlaps with GPU execution of next token!
+    bool decode_step_submit(int32_t token_id, int pos,
+                            bool greedy_only = false,
+                            int32_t forbid_eog0 = -1,
+                            int32_t forbid_eog1 = -1);
+    const float* decode_step_wait();
+    void wait_pending();
+
     // Fast GPU-accelerated greedy argmax over the most recently computed logits.
     // Returns token id (or -1 if unavailable).
     int32_t greedy_argmax() const;
+
+    uint32_t last_decode_dispatches() const;
+    uint32_t last_prefill_dispatches() const;
 
     void reset_kv_cache();
 

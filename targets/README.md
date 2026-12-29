@@ -12,7 +12,7 @@ All targets share the **same**:
 
 | Target | Hardware | Backend | Peak `pp512` (Q4 / Q8) | Peak `tg128@d0` (Q4 / Q8) | Report |
 |:---|:---|:---|---:|---:|:---|
-| [`apple-m4-max/`](apple-m4-max/) | Apple M4 Max (40-core GPU, 128 GB, 546 GB/s) | Pure Metal C++/Obj-C++ (runtime MSL) | **1998 / 2016 t/s** | **144.1 / 101.3 t/s** | [BENCHMARK_REPORT.md](apple-m4-max/BENCHMARK_REPORT.md) |
+| [`apple-m4-max/`](apple-m4-max/) | Apple M4 Max (40-core GPU, 128 GB, 546 GB/s) | Pure Metal C++/Obj-C++ (runtime MSL) | **2044 / 2033 t/s** | **148.2 / 102.1 t/s** | [BENCHMARK_REPORT.md](apple-m4-max/BENCHMARK_REPORT.md) |
 
 ## Adding a New Machine Target
 

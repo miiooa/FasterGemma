@@ -9,7 +9,7 @@ COMMON_FLAGS="-O3 -std=c++20 -Wall -Wextra -Wno-unused-parameter -I."
 OBJCXX_FLAGS="-fobjc-arc"
 LDFLAGS="-framework Metal -framework Foundation"
 
-echo "[build] Compiling iter4_lmhead_gemv_tune Gemma 3 Metal server..."
+echo "[build] Compiling iter5_merged_fcv Gemma 3 Metal server..."
 $CXX $COMMON_FLAGS -c gguf.cpp -o gguf.o
 $CXX $COMMON_FLAGS -c tokenizer.cpp -o tokenizer.o
 $CXX $COMMON_FLAGS -c server.cpp -o server.o

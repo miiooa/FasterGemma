@@ -705,14 +705,35 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body, bool k
         std::string full_text;
         int generated = 0;
         std::string finish_reason = "length";
+        const bool pipeline_env = !(std::getenv("GEMMA_PIPELINE") && std::atoi(std::getenv("GEMMA_PIPELINE")) == 0);
+        const bool can_pipeline = pipeline_env && !cfg_.profile && sc.stop.empty();
+        bool next_submitted = false;
+        bool submit_failed = false;
 
         for (int step = 0; step < max_gen; ++step) {
+            if (next_submitted) {
+                logits = model_.decode_step_wait();
+                next_submitted = false;
+                if (!logits) break;
+            }
             bool forbid_eog = sc.ignore_eos || (step < sc.min_tokens);
             SampleOut s = sample_from_logits(logits, model_.vocab_size(), sc, rng, forbid_eog, tokenizer_, model_.greedy_argmax());
 
             if (!forbid_eog && tokenizer_.is_eog(s.token)) {
                 finish_reason = "stop";
                 break;
+            }
+
+            // Submit next decode step asynchronously BEFORE CPU decode_token/json_dump/TCP send!
+            if (can_pipeline && (step + 1 < max_gen)) {
+                const bool forbid_next = sc.ignore_eos || (step + 1 < sc.min_tokens);
+                if (model_.decode_step_submit(s.token, pos++, greedy_only,
+                                              forbid_next ? tokenizer_.eos_id() : -1,
+                                              forbid_next ? tokenizer_.eot_id() : -1)) {
+                    next_submitted = true;
+                } else {
+                    submit_failed = true;
+                }
             }
 
             ++generated;
@@ -753,19 +774,23 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body, bool k
 
             std::string sse = "data: " + json_dump(chunk) + "\n\n";
             if (!send_http_chunk(fd, sse)) break;
+            if (submit_failed) break;
 
             if (hit_stop) {
                 finish_reason = "stop";
                 break;
             }
 
-            if (step + 1 < max_gen) {
+            if (!next_submitted && (step + 1 < max_gen)) {
                 const bool forbid_next = sc.ignore_eos || (step + 1 < sc.min_tokens);
                 logits = model_.decode_step(s.token, pos++, greedy_only,
                                             forbid_next ? tokenizer_.eos_id() : -1,
                                             forbid_next ? tokenizer_.eot_id() : -1);
                 if (!logits) break;
             }
+        }
+        if (next_submitted) {
+            model_.wait_pending();
         }
 
         // Send finish chunk
@@ -968,13 +993,32 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool keep_a
         std::string full_text;
         int generated = 0;
         std::string finish_reason = "length";
+        const bool pipeline_env = !(std::getenv("GEMMA_PIPELINE") && std::atoi(std::getenv("GEMMA_PIPELINE")) == 0);
+        const bool can_pipeline = pipeline_env && !cfg_.profile && sc.stop.empty();
+        bool next_submitted = false;
+        bool submit_failed = false;
 
         for (int step = 0; step < max_gen; ++step) {
+            if (next_submitted) {
+                logits = model_.decode_step_wait();
+                next_submitted = false;
+                if (!logits) break;
+            }
             bool forbid_eog = sc.ignore_eos || (step < sc.min_tokens);
             SampleOut s = sample_from_logits(logits, model_.vocab_size(), sc, rng, forbid_eog, tokenizer_, model_.greedy_argmax());
             if (!forbid_eog && tokenizer_.is_eog(s.token)) {
                 finish_reason = "stop";
                 break;
+            }
+            if (can_pipeline && (step + 1 < max_gen)) {
+                const bool forbid_next = sc.ignore_eos || (step + 1 < sc.min_tokens);
+                if (model_.decode_step_submit(s.token, pos++, greedy_only,
+                                              forbid_next ? tokenizer_.eos_id() : -1,
+                                              forbid_next ? tokenizer_.eot_id() : -1)) {
+                    next_submitted = true;
+                } else {
+                    submit_failed = true;
+                }
             }
             ++generated;
             utf8_pending += tokenizer_.decode_token(s.token, true);
@@ -994,14 +1038,18 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool keep_a
             choices.arr.push_back(std::move(ch));
             chunk.obj["choices"] = std::move(choices);
             if (!send_http_chunk(fd, "data: " + json_dump(chunk) + "\n\n")) break;
+            if (submit_failed) break;
 
-            if (step + 1 < max_gen) {
+            if (!next_submitted && (step + 1 < max_gen)) {
                 const bool forbid_next = sc.ignore_eos || (step + 1 < sc.min_tokens);
                 logits = model_.decode_step(s.token, pos++, greedy_only,
                                             forbid_next ? tokenizer_.eos_id() : -1,
                                             forbid_next ? tokenizer_.eot_id() : -1);
                 if (!logits) break;
             }
+        }
+        if (next_submitted) {
+            model_.wait_pending();
         }
 
         JsonValue endc = JsonValue::make_object();

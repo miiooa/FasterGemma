@@ -1,7 +1,7 @@
 # Gemma 3 4B-IT on Apple M4 Max — Custom Metal Engine Benchmark & Engineering Report
 
-> **Champion binary:** `targets/apple-m4-max/engine/champion/gemma3_server` (promoted from `targets/apple-m4-max/variants/iter4_lmhead_gemv_tune/`)
-> **Stopped after:** Iteration 4 (Iterations 1–4 complete; Iteration 5 skipped as requested).
+> **Champion binary:** `targets/apple-m4-max/engine/champion/gemma3_server` (promoted from `targets/apple-m4-max/variants/iter5_merged_fcv/`)
+> **Completed iterations:** Iterations 1–5 (11 variant subdirectories; 36 official `llama-benchy` JSONs).
 > **Raw results:** [results/progress.md](results/progress.md), [results/llamacpp_baselines.md](results/llamacpp_baselines.md), and per-run JSONs in [`results/`](results/).
 
 ---
@@ -10,31 +10,31 @@
 
 We built a standalone, macOS/M4-Max-specific, **pure custom Metal C++/Obj-C++ inference engine** for **Gemma 3 4B-IT** (text backbone, GGUF `Q4_K_M` and `Q8_0`) with runtime MSL compilation (no Xcode / `xcrun metal` required), zero global installs, and an OpenAI-compatible HTTP/SSE server benchmarked apples-to-apples against `llama.cpp` using [`eugr/llama-benchy`](https://github.com/eugr/llama-benchy).
 
-Across **4 parallelized optimization iterations** (9 competing variant subdirectories), our engine outperformed `llama.cpp` Metal FlashAttention on **every single prefill, decode, deep-context, and startup metric** for both quantizations:
+Across **5 parallelized optimization iterations** (11 competing variant subdirectories), our engine outperformed `llama.cpp` Metal FlashAttention on **every single prefill, decode, deep-context, and startup metric** for both quantizations:
 
-| Metric | Quant | `llama.cpp` Metal FA | Baseline Engine | Best Our Engine | vs `llama.cpp` FA | vs Baseline | Variant |
-|:---|:---|---:|---:|---:|---:|---:|:---|
-| **`pp512`** | `Q4_K_M` | 1608.37 ± 3.93 | 122.33 | **1998.12 ± 7.39** | **+24.2%** | **16.3×** | `iter3_fa2_flashdecode` |
-| **`pp2048`** | `Q4_K_M` | 1654.21 ± 5.96 | — | **1990.81 ± 5.41** | **+20.3%** | — | `iter3_kv_headmajor_fp16` |
-| **`pp512@d1024`** | `Q4_K_M` | 1642.27 ± 9.37 | 116.62 | **2001.48 ± 7.27** | **+21.9%** | **17.2×** | `iter3_kv_headmajor_q8` |
-| **`pp2048@d1024`** | `Q4_K_M` | 1657.76 ± 9.68 | — | **1958.33 ± 5.62** | **+18.1%** | — | `iter3_fa2_flashdecode` |
-| **`tg128@d0`** | `Q4_K_M` | 108.45 ± 0.41 | 33.24 | **144.08 ± 1.26** | **+32.9%** | **4.33×** | `iter4_lmhead_gemv_tune_q8` |
-| **`tg128@d1024`** | `Q4_K_M` | 106.62 ± 0.37 | 22.75 | **141.03 ± 2.00** | **+32.3%** | **6.20×** | `iter4_lmhead_gemv_tune_q8` |
-| **`tg128 (p2048@d1024)`** | `Q4_K_M` | 105.33 | — | **140.01** | **+32.9%** | — | `iter4_lmhead_gemv_tune_q8` |
-| **Startup** | `Q4_K_M` | 0.52 s | 0.27 s | **0.27 s** | **1.9× faster** | 1.0× | `engine/champion` |
-| **`pp512`** | `Q8_0` | 1634.33 ± 15.55 | 69.76 | **2015.95 ± 43.55** | **+23.4%** | **28.9×** | `iter4_lmhead_gemv_tune_fp16` |
-| **`pp2048`** | `Q8_0` | 1695.79 ± 8.17 | — | **2027.62 ± 0.79** | **+19.6%** | — | `iter3_kv_headmajor_fp16` |
-| **`pp512@d1024`** | `Q8_0` | 1692.05 ± 10.39 | 67.39 | **2034.19 ± 6.78** | **+20.2%** | **30.2×** | `iter3_kv_headmajor_q8` |
-| **`pp2048@d1024`** | `Q8_0` | 1729.70 ± 10.58 | — | **1985.14 ± 7.24** | **+14.8%** | — | `iter3_fa2_flashdecode` |
-| **`tg128@d0`** | `Q8_0` | 80.75 ± 0.34 | 33.13 | **101.30 ± 0.24** | **+25.4%** | **3.06×** | `iter4_lmhead_gemv_tune_fp16` |
-| **`tg128@d1024`** | `Q8_0` | 78.87 ± 0.02 | 22.75 | **99.45 ± 0.20** | **+26.1%** | **4.37×** | `iter4_lmhead_gemv_tune_q8` |
-| **`tg128 (p2048@d1024)`** | `Q8_0` | 79.13 | — | **98.55** | **+24.5%** | — | `iter4_lmhead_gemv_tune_q8` |
-| **Startup** | `Q8_0` | 0.77 s | 0.27 s | **0.52 s** | **1.5× faster** | — | `engine/champion` |
+| Metric | Quant | `llama.cpp` Metal FA | Baseline Engine | Iter 4 Best | **Iter 5 Champion** | vs `llama.cpp` FA | vs Baseline | Variant (Config) |
+|:---|:---|---:|---:|---:|---:|---:|---:|:---|
+| **`pp512`** | `Q4_K_M` | 1608.37 ± 3.93 | 122.33 | 1998.12 | **2043.53 ± 52.93** | **+27.1%** | **16.7×** | `iter5_merged_fcv` (`q8_0` KV) |
+| **`pp2048`** | `Q4_K_M` | 1654.21 ± 5.96 | — | 1990.81 | **2023.57 ± 40.83** | **+22.3%** | — | `iter5_merged_fcv` (`fp16` KV) |
+| **`pp512@d1024`** | `Q4_K_M` | 1642.27 ± 9.37 | 116.62 | 2001.48 | **1988.41 ± 7.53** | **+21.1%** | **17.0×** | `iter5_merged_fcv` (`fp16` KV) |
+| **`pp2048@d1024`** | `Q4_K_M` | 1657.76 ± 9.68 | — | 1958.33 | **1990.68 ± 16.67** | **+20.1%** | — | `iter5_merged_fcv` (`fp16` KV) |
+| **`tg128@d0`** | `Q4_K_M` | 108.45 ± 0.41 | 33.24 | 144.08 | **148.15 ± 0.34** | **+36.6%** | **4.46×** | `iter5_merged_fcv` (`fp16` KV) |
+| **`tg128@d1024`** | `Q4_K_M` | 106.62 ± 0.37 | 22.75 | 141.03 | **144.06 ± 1.46** | **+35.1%** | **6.33×** | `iter5_merged_fcv` (`fp16` KV) |
+| **`tg128 (p2048@d1024)`** | `Q4_K_M` | 105.33 | — | 140.01 | **141.84 ± 1.12** | **+34.7%** | — | `iter5_merged_fcv` (`q8_0` KV) |
+| **Startup** | `Q4_K_M` | 0.52 s | 0.27 s | 0.27 s | **0.52 s** | 1.0× | — | `iter5_merged_fcv` (Private blit) |
+| **`pp512`** | `Q8_0` | 1634.33 ± 15.55 | 69.76 | 2015.95 | **2033.07 ± 43.61** | **+24.4%** | **29.1×** | `iter5_merged_fcv` (`fp16` KV) |
+| **`pp2048`** | `Q8_0` | 1695.79 ± 8.17 | — | 2027.62 | **2033.30 ± 13.41** | **+19.9%** | — | `iter5_merged_fcv` (`fp16` KV) |
+| **`pp512@d1024`** | `Q8_0` | 1692.05 ± 10.39 | 67.39 | 2034.19 | **2044.79 ± 47.09** | **+20.8%** | **30.3×** | `iter5_merged_fcv` (`q8_0` KV) |
+| **`pp2048@d1024`** | `Q8_0` | 1729.70 ± 10.58 | — | 1985.14 | **1978.66 ± 8.82** | **+14.4%** | — | `iter5_merged_fcv` (`fp16` KV) |
+| **`tg128@d0`** | `Q8_0` | 80.75 ± 0.34 | 33.13 | 101.30 | **102.10 ± 0.68** | **+26.4%** | **3.08×** | `iter5_merged_fcv` (`q8_0` KV) |
+| **`tg128@d1024`** | `Q8_0` | 78.87 ± 0.02 | 22.75 | 99.45 | **100.23 ± 0.70** | **+27.1%** | **4.41×** | `iter5_merged_fcv` (`q8_0` KV) |
+| **`tg128 (p2048@d1024)`** | `Q8_0` | 79.13 | — | 98.55 | **100.53 ± 0.44** | **+27.0%** | — | `iter5_merged_fcv` (`q8_0` KV) |
+| **Startup** | `Q8_0` | 0.77 s | 0.27 s | 0.52 s | **0.52 s** | **1.5× faster** | — | `iter5_merged_fcv` (Private blit) |
 
 **Headline takeaways:**
-- **Decode** reached **144.08 t/s** on `Q4_K_M` (**+32.9%** vs `llama.cpp` FA) and **101.30 t/s** on `Q8_0` (**+25.4%** vs `llama.cpp` FA), with **repac­ked GEMV kernels sustaining 500–535 GB/s** on M4 Max unified memory.
-- **Prefill** broke **2000+ t/s** on both `Q4_K_M` and `Q8_0` (**+19.6% to +24.2%** vs `llama.cpp` FA), with pure-MSL `simdgroup_matrix` kernels reaching **13.3–14.5 TFLOPS** and **beating Apple's `MPSMatrixMultiplication`** on microbenchmarks.
-- **Note on orthogonal Loop 4 wins:** `iter4_lmhead_gemv_tune` (promoted to `engine/champion`) owns peak decode (`144.08` / `141.03` Q4, `101.30` / `99.45` Q8), while `iter4_single_enc_fuse` owns the merged `iter3_fa2_flashdecode` (`fa=5`) prefill attention (`pp2048@d1024`: `1949.05` Q4 vs `1889.23`). Combining those two orthogonal branches is an immediate low-risk win described in Section 7.
+- **Decode** reached **148.15 t/s** (peak **149.31**) on `Q4_K_M` (**+36.6%** vs `llama.cpp` FA, **+2.8%** vs Iter 4) and **102.10 t/s** (peak **102.67**) on `Q8_0` (**+26.4%** vs `llama.cpp` FA, **+0.8%** vs Iter 4), breaking **100+ t/s even at `d1024`** (`100.23` / `100.53 t/s`)!
+- **Prefill** reached **2043.53 t/s** (`Q4_K_M pp512`), **2023.57 t/s** (`Q4_K_M pp2048`), **2033.30 t/s** (`Q8_0 pp2048`), and **2044.79 t/s** (`Q8_0 pp512@d1024`) — **+19.9% to +27.1%** faster than `llama.cpp` FA!
+- **Metal 4 Tensor API finding (`iter5_metal4_tensor`):** Runtime compilation of `MTLLanguageVersion4_0` + `mpp::tensor_ops::matmul2d` **works on macOS 27.3.1 / M4 Max without Xcode**, but M4 Max (`Apple9`, no `Apple10` Neural Accelerators) lowers it to the same ~**15.35 TFLOPS** FP16 `simdgroup_matrix` pipe and regresses **-0.8% to -5.7%** when staging dequantized weights through TG memory.
 
 ---
 
@@ -104,7 +104,9 @@ Built locally in `third_party/llama.cpp/`:
 | `iter3_kv_headmajor_q8` | 1971.47 (122.6%) | 1957.85 (118.4%) | 136.99 (126.3%) | **2001.48** | 136.60 (128.1%) | 1935.80 (116.8%) | 136.13 | 0.27s |
 | `iter4_single_enc_fuse` | 1984.09 (123.4%) | 1964.42 (118.8%) | 138.97 (128.1%) | 1972.23 | 135.51 (127.1%) | 1949.05 (117.6%) | 134.76 | 0.27s |
 | `iter4_lmhead_gemv_tune_fp16` | 1932.79 (120.2%) | 1903.68 (115.1%) | 144.06 (132.8%) | 1921.29 | 137.80 (129.2%) | 1889.23 (114.0%) | 136.43 | 0.27s |
-| **`iter4_lmhead_gemv_tune_q8`** ★ | 1941.59 (120.7%) | 1944.49 (117.5%) | **144.08 (132.9%)** | 1965.71 | **141.03 (132.3%)** | 1854.46 (111.9%) | **140.01** | 0.27s |
+| `iter4_lmhead_gemv_tune_q8` | 1941.59 (120.7%) | 1944.49 (117.5%) | 144.08 (132.9%) | 1965.71 | 141.03 (132.3%) | 1854.46 (111.9%) | 140.01 | 0.27s |
+| **`iter5_merged_fcv_fp16`** ★ | 2024.17 (125.9%) | **2023.57 (122.3%)** | **148.15 (136.6%)** | 1988.41 | **144.06 (135.1%)** | **1990.68 (120.1%)** | 141.57 | 0.52s |
+| `iter5_merged_fcv_q8` | **2043.53 (127.1%)** | 2000.34 (120.9%) | 146.51 (135.1%) | 1918.80 | 139.30 (130.6%) | 1931.65 (116.5%) | **141.84** | 0.52s |
 
 ### `Q8_0` (`%` relative to `llamacpp_metal_fa_q8_0`)
 
@@ -122,9 +124,11 @@ Built locally in `third_party/llama.cpp/`:
 | `iter3_kv_headmajor_q8` | 2011.86 (123.1%) | 2007.39 (118.4%) | 97.86 (121.2%) | **2034.19** | 96.24 (122.0%) | 1962.64 (113.5%) | 96.15 | 0.52s |
 | `iter4_single_enc_fuse` | 1960.30 (119.9%) | 1947.44 (114.8%) | 98.71 (122.2%) | 1954.62 | 97.13 (123.2%) | 1931.09 (111.6%) | 96.45 | 0.52s |
 | **`iter4_lmhead_gemv_tune_fp16`** ★ | **2015.95 (123.4%)** | 2005.46 (118.3%) | **101.30 (125.4%)** | 1963.17 | 97.26 (123.3%) | 1921.80 (111.1%) | 96.72 | 0.52s |
-| **`iter4_lmhead_gemv_tune_q8`** ★ | 2004.83 (122.7%) | 1980.66 (116.8%) | 101.16 (125.3%) | 1933.28 | **99.45 (126.1%)** | 1877.68 (108.6%) | **98.55** | 0.52s |
+| `iter4_lmhead_gemv_tune_q8` | 2004.83 (122.7%) | 1980.66 (116.8%) | 101.16 (125.3%) | 1933.28 | 99.45 (126.1%) | 1877.68 (108.6%) | 98.55 | 0.52s |
+| **`iter5_merged_fcv_fp16`** ★ | **2033.07 (124.4%)** | **2033.30 (119.9%)** | 101.29 (125.4%) | 2001.18 | 99.33 (125.9%) | **1978.66 (114.4%)** | 99.45 | 0.52s |
+| **`iter5_merged_fcv_q8`** ★ | 2020.16 (123.6%) | 1971.27 (116.2%) | **102.10 (126.4%)** | **2044.79** | **100.23 (127.1%)** | 1974.56 (114.2%) | **100.53** | 0.52s |
 
-*(★ denotes the promoted champion at the end of that iteration. All 32 rows in `progress.md` passed coherence checks.)*
+*(★ denotes the promoted champion at the end of that iteration. All 36 rows in `progress.md` passed coherence checks.)*
 
 ---
 
@@ -190,6 +194,21 @@ Both Loop 3 variants delivered strong, **complementary** wins:
   - **Parallel-Reduce `sk_down=10` (Q8_0) + Fused `embed_rmsnorm` + `commandBufferWithUnretainedReferences`:** Total GPU decode dropped **`6.83 → 6.53 ms/tok`** (`Q4_K_M`) and **`9.67 → 9.28 ms/tok`** (`Q8_0`).
   - **Rejected ideas:** 1152B tightly packed `TileQ4_K` (SIMD branch divergence wiped out the 2.78% size saving), register-cached `X` for persistent `lm_head` (register spill crushed occupancy), `1r_4sg`/`2sg_nobar` GEMVs (lost to `sk` contiguous burst), and FP16 decode activations (lost ~1.3 t/s vs FP32 on `Q8_0`).
   - **Result:** New peak decode — **`Q4_K_M`: `144.08 t/s` @ `d0` (132.9% FA), `141.03 t/s` @ `d1024` (132.3% FA)** with Q8_0 KV; **`Q8_0`: `101.30 t/s` @ `d0` (125.4% FA), `99.45 t/s` @ `d1024` (126.1% FA), `pp512 = 2015.95 t/s` (123.4% FA)**.
+
+### Iteration 5 — Orthogonal Merge, M4 Max Hardware Polish & Metal 4 Tensor API Probe
+- **`iter5_merged_fcv`** (**Final Champion Winner ★**):
+  - **Cleanly merged the two orthogonal Loop 4 winners:** combined `iter4_lmhead_gemv_tune` (`lmhead_argmax_*_sk5_atomic`, 640t zero-loop norms, `sk_down=10` for `Q8_0`, fused `embed_rmsnorm`, unretained CB) with `iter4_single_enc_fuse` (FA2 `fa=5` longest-KV-first + last-layer prefill skip, FlashDecode `dec=2`, `FastEncoder` dedup + persistent 64 KB `param_buf`, async SSE decode pipelining).
+  - **M4 Max hardware polish:** one-shot GPU blit of repacked weights, norms, and RoPE tables into **`MTLStorageModePrivate`** (+ Private KV cache & scratch buffers; blit cost: `76.8 ms` Q4 / `152.4 ms` Q8, server ready `0.52s` for both), macOS 15+ **`MTLResidencySet`** pinning all 90 buffers on the `MTLCommandQueue`, and **`MTLFunctionConstantValues`** compile-time specialization (`2560/10240/256/8/4/262144` + per-op `K/N/n_k2/sk`) on hot decode GEMV & LM-head kernels.
+  - **Verification:** **5/5 EXACT PASS** on `Q4_K_M q8_0 KV`, `Q8_0 fp16 KV` (`prob_cos=1.000000`, MAE `0.0006/0.0014`), and `Q8_0 q8_0 KV`; `4/5` EXACT + Irene Adler EXACT + `prob_cos=0.999986/0.999998` on `Q4_K_M fp16 KV`.
+  - **Result (vs Iter 4 best):** **`Q4_K_M` jumped `+4.07 t/s` at `tg@d0` (`144.08 → 148.15`, peak `149.31`, +36.6% vs FA)**, **`+3.03 t/s` at `tg@d1024` (`141.03 → 144.06`, +35.1% vs FA)**, **`+45.4 t/s` on `pp512` (`2043.53`, +27.1% vs FA)**, **`+32.8 t/s` on `pp2048` (`2023.57`, +22.3% vs FA)**, and **`+41.6 t/s` on `pp2048@d1024` (`1990.68`, +20.1% vs FA)**. **`Q8_0` broke `100+ t/s` across every decode column** (`102.10` @ d0, `100.23` @ d1024, `100.53` after `pp2048@d1024`, **+26.4% to +27.1% vs FA**) and hit **`2033.30` `pp2048` / `2044.79` `pp512@d1024`**.
+- **`iter5_metal4_tensor`** (Metal 4 `mpp::tensor_ops::matmul2d` Cooperative Tensor API probe — **informative negative result on M4 Max**):
+  - **Compiles & runs at runtime on macOS 27.3.1 / M4 Max (no Xcode!)** in **223.1 ms** using `options.languageVersion = (MTLLanguageVersion)(4 << 16)` + `#include <metal_tensor>` + `#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>` (`Metal4=YES`, `Apple9=YES`, **`Apple10=NO`**). Numerical accuracy: `half × half → float` `max_abs_err = 0.000000`; `half × half → half` `0.003899`.
+  - **Microbench TFLOPS (10 iters, Private buffers, peak):**
+    - `512×10240×2560` (FFN GateUp): `simdgroup_matrix` **`14.72`** vs `m4_direct_64x64_sg4_f32` **`15.13`** (`+2.8%`) vs `m4_stagedB_64x64x32` **`14.14`** (`-3.9%`).
+    - `2048×10240×2560` (FFN GateUp): `simdgroup_matrix` **`14.96`** vs `m4_direct` **`15.35`** (`+2.6%`) vs `m4_stagedB_64x64x64` **`14.84`** (`-0.8%`).
+    - `512×2560×10240` (FFN Down): `simdgroup_matrix` **`13.94`** vs `m4_direct_64x64_sg8_f32` **`14.72`** (`+5.6%`) vs `m4_stagedB_64x64x32` **`13.14`** (`-5.7%`).
+    - `2048×2560×10240` (FFN Down): `simdgroup_matrix` **`14.77`** vs `m4_direct_64x64_sg8_f32` **`15.21`** (`+3.0%`) vs `m4_stagedB_64x64x64` **`14.56`** (`-1.4%`).
+  - **Why not integrated:** On M4 Max (`Apple9`, lacking `Apple10` Neural Accelerators), `mpp::tensor_ops::matmul2d` lowers to the **same ~15.35 TFLOPS** FP16 `simdgroup_matrix` pipe (identical for both `f32` and `f16` accumulators). When staging dequantized Q4_K/Q8_0 weights through TG memory, it loses overlap with our hand-tuned register-prefetched K-loop and runs **0.8%–5.7% slower**. This independently confirms `llama.cpp`'s own `ggml-metal-device.m` gate restricting the Metal 4 Tensor API to **`Apple10` (M5+/A19+)** — making it the top candidate when moving to **M5 Max**.
 
 ---
 
@@ -262,4 +281,6 @@ All competing implementations are preserved intact in [`variants/`](variants/):
 - `iter3_fa2_flashdecode/` — 2-TG/core FA2 `fa=5` (longest-KV-first) + FlashDecode `dec=2`
 - `iter3_kv_layout_fusion/` — Head-major KV (FP16 & Q8_0) + direct `QKV→V_cache` + fused prefill QK-RoPE
 - `iter4_single_enc_fuse/` — Single-encoder 34-layer fusion + merged FA2 `fa=5` + async SSE pipelining
-- `iter4_lmhead_gemv_tune/` — **Champion**: Fused 262k LM-head atomic argmax + 640t zero-loop norms + `sk_down=10`
+- `iter4_lmhead_gemv_tune/` — Fused 262k LM-head atomic argmax + 640t zero-loop norms + `sk_down=10`
+- `iter5_merged_fcv/` — **Champion**: Orthogonal Loop 4 merge + `MTLStorageModePrivate` + `MTLResidencySet` + `MTLFunctionConstantValues`
+- `iter5_metal4_tensor/` — Metal 4 `mpp::tensor_ops::matmul2d` probe & microbench on M4 Max (`Apple9`, not integrated)

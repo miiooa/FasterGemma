@@ -19,7 +19,7 @@ namespace gemma {
 namespace {
 
 constexpr int kMaxPrefillChunk = 2048;
-constexpr uint32_t kMaxAttnSplits = 32;
+constexpr uint32_t kMaxAttnSplits = 64;
 constexpr uint32_t kArgmaxGroups = 256;
 constexpr uint32_t kMaxArgmaxGroups = 4096;
 constexpr uint32_t kArgmaxAtomicBuckets = 256;
@@ -339,6 +339,14 @@ struct EmbedParams {
     float scale;
 };
 
+struct EmbedRMSNormParams {
+    uint32_t n_tok;
+    uint32_t K;
+    uint32_t n_k2;
+    float scale;
+    float eps;
+};
+
 struct RMSNormParams {
     uint32_t D;
     float eps;
@@ -352,6 +360,7 @@ struct QKRopeKVParams {
     uint32_t head_dim;
     uint32_t kv_stride_slots;
     uint32_t skip_v;
+    uint32_t q_mode;
     float eps;
     float scale_log2e;
 };
@@ -448,10 +457,88 @@ struct RepackJob {
     uint64_t tile_end = 0;
 };
 
+// State-tracking compute command encoder wrapper:
+// - Eliminates redundant setComputePipelineState / setBuffer calls across 34 layers
+// - Uses cheap setBufferOffset when buffer handle matches (single weight/norm arena!)
+// - Supports both setBytes and persistent 64 KB param_buf slab
+struct FastEncoder {
+    id<MTLComputeCommandEncoder> enc = nil;
+    bool concurrent = false;
+    bool use_param_buf = false;
+    id<MTLBuffer> param_buf = nil;
+    uint8_t* param_base = nullptr;
+    size_t param_off = 0;
+    size_t param_cap = 0;
+
+    id<MTLComputePipelineState> cur_pso = nil;
+    id<MTLBuffer> cur_buf[10] = {};
+    size_t cur_off[10] = {};
+    uint32_t dispatch_count = 0;
+
+    void reset(id<MTLComputeCommandEncoder> e, bool conc, bool pbuf,
+               id<MTLBuffer> pb, uint8_t* pbase, size_t pcap) {
+        enc = e;
+        concurrent = conc;
+        use_param_buf = pbuf;
+        param_buf = pb;
+        param_base = pbase;
+        param_off = 0;
+        param_cap = pcap;
+        cur_pso = nil;
+        for (int i = 0; i < 10; ++i) {
+            cur_buf[i] = nil;
+            cur_off[i] = ~size_t(0);
+        }
+        dispatch_count = 0;
+    }
+
+    inline void set_pso(id<MTLComputePipelineState> pso) {
+        if (cur_pso != pso) {
+            [enc setComputePipelineState:pso];
+            cur_pso = pso;
+        }
+    }
+
+    inline void set_buf(id<MTLBuffer> b, size_t off, uint32_t idx) {
+        if (cur_buf[idx] == b) {
+            if (cur_off[idx] != off) {
+                [enc setBufferOffset:off atIndex:idx];
+                cur_off[idx] = off;
+            }
+        } else {
+            [enc setBuffer:b offset:off atIndex:idx];
+            cur_buf[idx] = b;
+            cur_off[idx] = off;
+        }
+    }
+
+    inline void set_params(const void* data, size_t len, uint32_t idx) {
+        if (use_param_buf && param_off + len <= param_cap) {
+            const size_t off = param_off;
+            std::memcpy(param_base + off, data, len);
+            param_off = (off + len + 15u) & ~size_t(15u);
+            set_buf(param_buf, off, idx);
+        } else {
+            [enc setBytes:data length:len atIndex:idx];
+            cur_buf[idx] = nil;
+            cur_off[idx] = ~size_t(0);
+        }
+    }
+
+    inline void dispatch(MTLSize grid, MTLSize tg) {
+        if (concurrent && dispatch_count > 0) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        ++dispatch_count;
+    }
+};
+
 } // namespace
 
 struct Gemma3Model::Impl {
     MetalRuntime* runtime = nil;
+    id residency_set = nil; // id<MTLResidencySet> on macOS 15+
 
     // Repacked unified weight arena(s), F32 norm buffer, and precomputed RoPE inv_freq
     std::vector<id<MTLBuffer>> weight_arenas;
@@ -473,10 +560,22 @@ struct Gemma3Model::Impl {
     uint32_t nsg_gu = 1;   // SGs/TG when sk_gu == 1
     uint32_t nsg_lm = 1;   // SGs/TG for LM head when sk_lm == 0
     uint32_t mma_mode = 10; // 8=DB-8x8 64x64x32, 9=DB-8x8 32x64x32, 10=DB-8x8 hybrid(QKV/O=32,FFN=64), 11=DB-8x8(GU=64,rest=32)
-    uint32_t fa_prefill = 2; // 0=legacy gqa2, 1=FA2(BQ16), 2=FA2-D64(reg-Q, coalesced head-major)
+    uint32_t fa_prefill = 5; // 0=gqa2, 1=FA2(BQ16), 2=FA2-D64(head-major,LKF), 5=FA2-sQ-D64(15KB,2-TG/core,LKF)
+    uint32_t decode_attn_mode = 2; // 0=legacy splitk, 2=single_8tg + 2x-unrolled s1_nsg + s2_fast
+    uint32_t decode_single_thresh = 64;
+    uint32_t decode_single_nsg = 4;
+    uint32_t decode_split_div = 64;
+    uint32_t decode_nsg = 4;
+    uint32_t enc_mode = 0;         // 0=MTLDispatchTypeSerial, 1=MTLDispatchTypeConcurrent + barriers
+    uint32_t param_mode = 1;       // 0=setBytes, 1=persistent 64KB param_buf + setBufferOffset
+    uint32_t use_unretained_cb = 1;// 1=commandBufferWithUnretainedReferences
+    uint32_t use_private_mem = 1;  // 1=MTLStorageModePrivate for weights/KV/GPU scratch
+    uint32_t use_residency_set = 1;// 1=MTLResidencySet on MTLCommandQueue (macOS 15+)
+    uint32_t use_fcv = 1;          // 1=MTLFunctionConstantValues specialization for hot decode kernels
     uint32_t prefill_chunk = 2048;
+    uint32_t stats_enabled = 0;
     uint32_t qk_fused_prefill = 1; // 1=token-centric fused QK-norm+RoPE+KV (n_tok>=64), 0=head-parallel
-    uint32_t lm_mode = 1;      // 0=logits+argmax1, 1=fused sk5_atomic, 2=fused sk5_4t, 3=fused 1r_4sg
+    uint32_t lm_mode = 1;      // 0=logits+argmax2stage, 1=fused sk5_atomic, 2=fused sk5_4t, 3=fused 1r_4sg
     uint32_t lm_tgs = 2048;    // grid size for lm_mode 2/3
     uint32_t qkv_mode = 0;     // 0=sk, 1=1r_4sg (zero-barrier)
     uint32_t o_mode = 0;       // 0=sk, 1=1r_4sg (zero-barrier)
@@ -490,6 +589,10 @@ struct Gemma3Model::Impl {
     // Precompiled PSOs
     id<MTLComputePipelineState> pso_embed_q6_k = nil;
     id<MTLComputePipelineState> pso_embed_q8_0 = nil;
+    id<MTLComputePipelineState> pso_embed_rmsnorm_q6_k_f32 = nil;
+    id<MTLComputePipelineState> pso_embed_rmsnorm_q6_k_f16 = nil;
+    id<MTLComputePipelineState> pso_embed_rmsnorm_q8_0_f32 = nil;
+    id<MTLComputePipelineState> pso_embed_rmsnorm_q8_0_f16 = nil;
     id<MTLComputePipelineState> pso_embed_rmsnorm_q6_k_d2560 = nil;
     id<MTLComputePipelineState> pso_embed_rmsnorm_q8_0_d2560 = nil;
     id<MTLComputePipelineState> pso_rmsnorm = nil;
@@ -510,6 +613,11 @@ struct Gemma3Model::Impl {
     id<MTLComputePipelineState> pso_attn_splitk_s1_f16 = nil;
     id<MTLComputePipelineState> pso_attn_splitk_s1_q8 = nil;
     id<MTLComputePipelineState> pso_attn_splitk_s2 = nil;
+    id<MTLComputePipelineState> pso_attn_single_8tg_f16 = nil;
+    id<MTLComputePipelineState> pso_attn_single_8tg_q8 = nil;
+    id<MTLComputePipelineState> pso_attn_splitk_s1_nsg_f16 = nil;
+    id<MTLComputePipelineState> pso_attn_splitk_s1_nsg_q8 = nil;
+    id<MTLComputePipelineState> pso_attn_splitk_s2_fast = nil;
     id<MTLComputePipelineState> pso_attn_prefill_gqa2_f16 = nil;
     id<MTLComputePipelineState> pso_attn_prefill_gqa2_q8 = nil;
     id<MTLComputePipelineState> pso_attn_prefill_fa = nil;
@@ -517,14 +625,25 @@ struct Gemma3Model::Impl {
     id<MTLComputePipelineState> pso_attn_prefill_fa2_d64_f16kv_of32 = nil;
     id<MTLComputePipelineState> pso_attn_prefill_fa2_d64_q8kv_of16 = nil;
     id<MTLComputePipelineState> pso_attn_prefill_fa2_d64_q8kv_of32 = nil;
+    id<MTLComputePipelineState> pso_attn_prefill_fa2_sq_d64_f16kv_of16 = nil;
+    id<MTLComputePipelineState> pso_attn_prefill_fa2_sq_d64_f16kv_of32 = nil;
+    id<MTLComputePipelineState> pso_attn_prefill_fa2_sq_d64_q8kv_of16 = nil;
+    id<MTLComputePipelineState> pso_attn_prefill_fa2_sq_d64_q8kv_of32 = nil;
     id<MTLComputePipelineState> pso_cast_f32_to_f16 = nil;
     id<MTLComputePipelineState> pso_argmax_stage1 = nil;
+    id<MTLComputePipelineState> pso_argmax_stage2 = nil;
     id<MTLComputePipelineState> pso_matvec_q4_k = nil;
     id<MTLComputePipelineState> pso_matvec_q6_k = nil;
     id<MTLComputePipelineState> pso_matvec_q8_0 = nil;
     id<MTLComputePipelineState> pso_matvec_q4_k_sk = nil;
     id<MTLComputePipelineState> pso_matvec_q6_k_sk = nil;
     id<MTLComputePipelineState> pso_matvec_q8_0_sk = nil;
+    id<MTLComputePipelineState> pso_matvec_o_q4_k_sk = nil;
+    id<MTLComputePipelineState> pso_matvec_o_q6_k_sk = nil;
+    id<MTLComputePipelineState> pso_matvec_o_q8_0_sk = nil;
+    id<MTLComputePipelineState> pso_matvec_down_q4_k_sk = nil;
+    id<MTLComputePipelineState> pso_matvec_down_q6_k_sk = nil;
+    id<MTLComputePipelineState> pso_matvec_down_q8_0_sk = nil;
     id<MTLComputePipelineState> pso_qkv_sk_q4k_q4k_q4k = nil;
     id<MTLComputePipelineState> pso_qkv_sk_q4k_q4k_q6k = nil;
     id<MTLComputePipelineState> pso_qkv_sk_q8_0_q8_0_q8_0 = nil;
@@ -635,9 +754,21 @@ struct Gemma3Model::Impl {
     id<MTLBuffer> logits_buf = nil;
     id<MTLBuffer> argmax_buf = nil;
     id<MTLBuffer> argmax_atomic_buf = nil;
+    id<MTLBuffer> argmax_token_buf = nil; // 4-byte GPU argmax stage-2 output
+    id<MTLBuffer> param_buf = nil;        // 64 KB persistent parameter slab
+    uint8_t* param_base = nullptr;
     bool argmax_valid = false;
     bool argmax_used_atomic = false;
     uint32_t active_argmax_groups = kArgmaxGroups;
+
+    // Async pipelined decode state + instrumentation
+    id<MTLCommandBuffer> pending_cb = nil;
+    int32_t pending_token_id = 0;
+    int pending_pos = -1;
+    uint32_t last_decode_dispatches = 0;
+    uint32_t last_prefill_dispatches = 0;
+    uint64_t decode_encode_ns_sum = 0;
+    uint64_t decode_encode_calls = 0;
 
     // KV Cache per layer (FP16, [max_ctx, n_kv_heads, head_dim])
     std::vector<id<MTLBuffer>> k_cache;
@@ -673,39 +804,39 @@ struct Gemma3Model::Impl {
         }
     }
 
-    void encode_matmul(id<MTLComputeCommandEncoder> enc,
+    void encode_matmul(FastEncoder& fe,
                        const WeightRef& w,
                        id<MTLBuffer> x_b, size_t x_off,
                        id<MTLBuffer> y_b, size_t y_off,
                        uint32_t M,
                        uint32_t sk_factor = 0,
-                       uint32_t nsg_regular = 1) {
+                       uint32_t nsg_regular = 1,
+                       id<MTLComputePipelineState> sk_pso_override = nil) {
         const uint32_t N = static_cast<uint32_t>(w.ne1);
         const uint32_t K = static_cast<uint32_t>(w.ne0);
         const uint32_t n_k2 = (K + 511) / 512;
         MatmulParams mp{M, N, K, n_k2};
 
         if (M == 1 && sk_factor > 0) {
-            id<MTLComputePipelineState> pso = matmul_pso(w.type, 1, true);
+            id<MTLComputePipelineState> pso = sk_pso_override ? sk_pso_override : matmul_pso(w.type, 1, true);
             const uint32_t n_tiles = (N + 3) / 4;
             const uint32_t eff_sk = std::min(sk_factor, std::min(20u, n_k2));
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:w.buf offset:w.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:y_b offset:y_off atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32 * eff_sk, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(w.buf, w.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(y_b, y_off, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake(n_tiles, 1, 1), MTLSizeMake(32 * eff_sk, 1, 1));
         } else if (M == 1) {
             id<MTLComputePipelineState> pso = matmul_pso(w.type, 1, false);
             const uint32_t n_tiles = (N + 3) / 4;
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:w.buf offset:w.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:y_b offset:y_off atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((n_tiles + nsg_regular - 1) / nsg_regular, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32 * nsg_regular, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(w.buf, w.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(y_b, y_off, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake((n_tiles + nsg_regular - 1) / nsg_regular, 1, 1),
+                        MTLSizeMake(32 * nsg_regular, 1, 1));
         } else if (M >= 8) {
             uint32_t kind = 0; // 0: 64x64x32 (128t), 1: 32x64x32 (128t), 2: 64x64x64 (256t)
             if (M <= 32 || mma_mode == 1) {
@@ -746,31 +877,32 @@ struct Gemma3Model::Impl {
                     default: break;
                 }
             }
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:w.buf offset:w.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:y_b offset:y_off atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((M + bm - 1) / bm, (N + 63) / 64, 1)
-                threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(w.buf, w.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(y_b, y_off, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake((M + bm - 1) / bm, (N + 63) / 64, 1),
+                        MTLSizeMake(tg_threads, 1, 1));
         } else {
             id<MTLComputePipelineState> pso = matmul_pso(w.type, M, false);
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:w.buf offset:w.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:y_b offset:y_off atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, (M + 7) / 8, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(w.buf, w.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(y_b, y_off, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake((N + 3) / 4, (M + 7) / 8, 1),
+                        MTLSizeMake(128, 1, 1));
         }
     }
 
-    void encode_matvec_decode(id<MTLComputeCommandEncoder> enc,
+    void encode_matvec_decode(FastEncoder& fe,
                               const WeightRef& w,
                               id<MTLBuffer> x_b, size_t x_off,
                               id<MTLBuffer> y_b, size_t y_off,
                               uint32_t mode,
-                              uint32_t sk_factor) {
+                              uint32_t sk_factor,
+                              id<MTLComputePipelineState> fcv_sk_pso = nil) {
         const uint32_t N = static_cast<uint32_t>(w.ne1);
         const uint32_t K = static_cast<uint32_t>(w.ne0);
         const uint32_t n_k2 = (K + 511) / 512;
@@ -784,13 +916,12 @@ struct Gemma3Model::Impl {
                 case GGMLType::Q8_0: pso = pso_matvec_q8_0_1r_4sg; break;
                 default: break;
             }
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:w.buf offset:w.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:y_b offset:y_off atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(w.buf, w.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(y_b, y_off, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake(n_tiles, 1, 1), MTLSizeMake(128, 1, 1));
         } else if (mode == 2) {
             id<MTLComputePipelineState> pso = nil;
             switch (w.type) {
@@ -799,19 +930,18 @@ struct Gemma3Model::Impl {
                 case GGMLType::Q8_0: pso = pso_matvec_q8_0_1r_8sg_sk2; break;
                 default: break;
             }
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:w.buf offset:w.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:y_b offset:y_off atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(w.buf, w.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(y_b, y_off, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake(n_tiles, 1, 1), MTLSizeMake(256, 1, 1));
         } else {
-            encode_matmul(enc, w, x_b, x_off, y_b, y_off, 1, sk_factor);
+            encode_matmul(fe, w, x_b, x_off, y_b, y_off, 1, sk_factor, 1, fcv_sk_pso);
         }
     }
 
-    bool encode_fused_qkv(id<MTLComputeCommandEncoder> enc,
+    bool encode_fused_qkv(FastEncoder& fe,
                           const LayerWeights& lw,
                           id<MTLBuffer> x_b, size_t x_off,
                           id<MTLBuffer> v_cache_buf,
@@ -827,9 +957,9 @@ struct Gemma3Model::Impl {
         }
 
         if (!pso) {
-            encode_matmul(enc, lw.attn_q, x_b, x_off, q_buf, 0, 1, sk_qkv);
-            encode_matmul(enc, lw.attn_k, x_b, x_off, k_buf, 0, 1, sk_qkv);
-            encode_matmul(enc, lw.attn_v, x_b, x_off, v_buf, 0, 1, sk_qkv);
+            encode_matmul(fe, lw.attn_q, x_b, x_off, q_buf, 0, 1, sk_qkv);
+            encode_matmul(fe, lw.attn_k, x_b, x_off, k_buf, 0, 1, sk_qkv);
+            encode_matmul(fe, lw.attn_v, x_b, x_off, v_buf, 0, 1, sk_qkv);
             return false;
         }
 
@@ -844,21 +974,20 @@ struct Gemma3Model::Impl {
         const uint32_t total_tiles = (Nq + 3) / 4 + (Nk + 3) / 4 + (Nv + 3) / 4;
         const uint32_t tg_threads = use_1r ? 128u : (32u * std::min(sk_qkv, std::min(8u, n_k2)));
 
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:lw.attn_q.buf offset:lw.attn_q.offset atIndex:0];
-        [enc setBuffer:lw.attn_k.buf offset:lw.attn_k.offset atIndex:1];
-        [enc setBuffer:lw.attn_v.buf offset:lw.attn_v.offset atIndex:2];
-        [enc setBuffer:x_b offset:x_off atIndex:3];
-        [enc setBuffer:q_buf offset:0 atIndex:4];
-        [enc setBuffer:k_buf offset:0 atIndex:5];
-        [enc setBuffer:(direct_v ? v_cache_buf : v_buf) offset:0 atIndex:6];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(total_tiles, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+        fe.set_pso(pso);
+        fe.set_buf(lw.attn_q.buf, lw.attn_q.offset, 0);
+        fe.set_buf(lw.attn_k.buf, lw.attn_k.offset, 1);
+        fe.set_buf(lw.attn_v.buf, lw.attn_v.offset, 2);
+        fe.set_buf(x_b, x_off, 3);
+        fe.set_buf(q_buf, 0, 4);
+        fe.set_buf(k_buf, 0, 5);
+        fe.set_buf(direct_v ? v_cache_buf : v_buf, 0, 6);
+        fe.set_params(&fp, sizeof(fp), 7);
+        fe.dispatch(MTLSizeMake(total_tiles, 1, 1), MTLSizeMake(tg_threads, 1, 1));
         return direct_v;
     }
 
-    void encode_interleaved_gate_up_geglu(id<MTLComputeCommandEncoder> enc,
+    void encode_interleaved_gate_up_geglu(FastEncoder& fe,
                                           const LayerWeights& lw,
                                           id<MTLBuffer> x_b, size_t x_off,
                                           uint32_t M) {
@@ -872,34 +1001,32 @@ struct Gemma3Model::Impl {
             id<MTLComputePipelineState> pso = (lw.ffn_gate_up.type == GGMLType::Q4_K)
                                               ? pso_gu_geglu_2sg_q4_k : pso_gu_geglu_2sg_q8_0;
             constexpr uint32_t nsg = 4; // 128t/TG = 2 tiles/TG, ZERO barriers!
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:lw.ffn_gate_up.buf offset:lw.ffn_gate_up.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:gate_buf offset:0 atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((N + nsg - 1) / nsg, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32 * nsg, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(lw.ffn_gate_up.buf, lw.ffn_gate_up.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(gate_buf, 0, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake((N + nsg - 1) / nsg, 1, 1), MTLSizeMake(32 * nsg, 1, 1));
         } else if (M == 1 && sk_gu > 1) {
             id<MTLComputePipelineState> pso = (lw.ffn_gate_up.type == GGMLType::Q4_K)
                                               ? pso_gu_geglu_q4_k_sk : pso_gu_geglu_q8_0_sk;
             const uint32_t eff_sk = std::min(sk_gu, std::min(8u, n_k2));
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:lw.ffn_gate_up.buf offset:lw.ffn_gate_up.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:gate_buf offset:0 atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32 * eff_sk, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(lw.ffn_gate_up.buf, lw.ffn_gate_up.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(gate_buf, 0, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake(n_tiles, 1, 1), MTLSizeMake(32 * eff_sk, 1, 1));
         } else if (M == 1) {
             id<MTLComputePipelineState> pso = (lw.ffn_gate_up.type == GGMLType::Q4_K)
                                               ? pso_gu_geglu_q4_k : pso_gu_geglu_q8_0;
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:lw.ffn_gate_up.buf offset:lw.ffn_gate_up.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:gate_buf offset:0 atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((n_tiles + nsg_gu - 1) / nsg_gu, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32 * nsg_gu, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(lw.ffn_gate_up.buf, lw.ffn_gate_up.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(gate_buf, 0, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake((n_tiles + nsg_gu - 1) / nsg_gu, 1, 1),
+                        MTLSizeMake(32 * nsg_gu, 1, 1));
         } else if (M >= 8) {
             uint32_t kind = 0; // 0: 64x64x32, 1: 32x64x32, 2: 64x64x64
             if (M <= 32 || mma_mode == 1) {
@@ -923,41 +1050,39 @@ struct Gemma3Model::Impl {
                 bm = 64; tg_threads = 256;
                 pso = is_q4k ? pso_mma_64x64x64_gu_geglu_q4_k : pso_mma_64x64x64_gu_geglu_q8_0;
             }
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:lw.ffn_gate_up.buf offset:lw.ffn_gate_up.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:gate_buf offset:0 atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((M + bm - 1) / bm, (N + 31) / 32, 1)
-                threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(lw.ffn_gate_up.buf, lw.ffn_gate_up.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(gate_buf, 0, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake((M + bm - 1) / bm, (N + 31) / 32, 1),
+                        MTLSizeMake(tg_threads, 1, 1));
         } else {
             id<MTLComputePipelineState> pso = (lw.ffn_gate_up.type == GGMLType::Q4_K)
                                               ? pso_matmul_gu_geglu_q4_k_m8
                                               : pso_matmul_gu_geglu_q8_0_m8;
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:lw.ffn_gate_up.buf offset:lw.ffn_gate_up.offset atIndex:0];
-            [enc setBuffer:x_b offset:x_off atIndex:1];
-            [enc setBuffer:gate_buf offset:0 atIndex:2];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(n_tiles, (M + 7) / 8, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            fe.set_pso(pso);
+            fe.set_buf(lw.ffn_gate_up.buf, lw.ffn_gate_up.offset, 0);
+            fe.set_buf(x_b, x_off, 1);
+            fe.set_buf(gate_buf, 0, 2);
+            fe.set_params(&mp, sizeof(mp), 3);
+            fe.dispatch(MTLSizeMake(n_tiles, (M + 7) / 8, 1), MTLSizeMake(128, 1, 1));
         }
     }
 
-    void encode_cast_f32_to_f16(id<MTLComputeCommandEncoder> enc,
+    void encode_cast_f32_to_f16(FastEncoder& fe,
                                 id<MTLBuffer> src, size_t src_off,
                                 id<MTLBuffer> dst, size_t dst_off,
                                 uint32_t n_elems) {
         const uint32_t n4 = n_elems >> 2;
-        [enc setComputePipelineState:pso_cast_f32_to_f16];
-        [enc setBuffer:src offset:src_off atIndex:0];
-        [enc setBuffer:dst offset:dst_off atIndex:1];
-        [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake((n4 + 255) / 256, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        fe.set_pso(pso_cast_f32_to_f16);
+        fe.set_buf(src, src_off, 0);
+        fe.set_buf(dst, dst_off, 1);
+        fe.set_params(&n4, sizeof(n4), 2);
+        fe.dispatch(MTLSizeMake((n4 + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
     }
 
-    void encode_matmul_db_f16x(id<MTLComputeCommandEncoder> enc,
+    void encode_matmul_db_f16x(FastEncoder& fe,
                                const WeightRef& w,
                                id<MTLBuffer> x_f16_b, size_t x_off,
                                id<MTLBuffer> y_b, size_t y_off,
@@ -1014,16 +1139,16 @@ struct Gemma3Model::Impl {
                 default: break;
             }
         }
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:w.buf offset:w.offset atIndex:0];
-        [enc setBuffer:x_f16_b offset:x_off atIndex:1];
-        [enc setBuffer:y_b offset:y_off atIndex:2];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((M + bm - 1) / bm, (N + 63) / 64, 1)
-            threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+        fe.set_pso(pso);
+        fe.set_buf(w.buf, w.offset, 0);
+        fe.set_buf(x_f16_b, x_off, 1);
+        fe.set_buf(y_b, y_off, 2);
+        fe.set_params(&mp, sizeof(mp), 3);
+        fe.dispatch(MTLSizeMake((M + bm - 1) / bm, (N + 63) / 64, 1),
+                    MTLSizeMake(tg_threads, 1, 1));
     }
 
-    bool encode_fused_qkv_prefill_f16x(id<MTLComputeCommandEncoder> enc,
+    bool encode_fused_qkv_prefill_f16x(FastEncoder& fe,
                                        const LayerWeights& lw,
                                        id<MTLBuffer> x_f16_b, size_t x_off,
                                        id<MTLBuffer> v_cache_buf,
@@ -1052,9 +1177,9 @@ struct Gemma3Model::Impl {
                            : (use_8sg ? pso_mma_db_64x64x32_8sg_qkv_q8_0_q8_0_q8_0 : pso_mma_db_64x64x32_qkv_q8_0_q8_0_q8_0));
         }
         if (!pso) {
-            encode_matmul_db_f16x(enc, lw.attn_q, x_f16_b, x_off, q_buf, 0, M, true);
-            encode_matmul_db_f16x(enc, lw.attn_k, x_f16_b, x_off, k_buf, 0, M, true);
-            encode_matmul_db_f16x(enc, lw.attn_v, x_f16_b, x_off, v_buf, 0, M, true);
+            encode_matmul_db_f16x(fe, lw.attn_q, x_f16_b, x_off, q_buf, 0, M, true);
+            encode_matmul_db_f16x(fe, lw.attn_k, x_f16_b, x_off, k_buf, 0, M, true);
+            encode_matmul_db_f16x(fe, lw.attn_v, x_f16_b, x_off, v_buf, 0, M, true);
             return false;
         }
         const uint32_t Nq = static_cast<uint32_t>(lw.attn_q.ne1);
@@ -1067,21 +1192,21 @@ struct Gemma3Model::Impl {
         FusedQKVPrefillParams fp{M, Nq, Nk, Nv, K, n_k2, start_pos, kv_stride_slots, v_mode};
         const uint32_t total_n_blks = (Nq + 63) / 64 + (Nk + 63) / 64 + (Nv + 63) / 64;
 
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:lw.attn_q.buf offset:lw.attn_q.offset atIndex:0];
-        [enc setBuffer:lw.attn_k.buf offset:lw.attn_k.offset atIndex:1];
-        [enc setBuffer:lw.attn_v.buf offset:lw.attn_v.offset atIndex:2];
-        [enc setBuffer:x_f16_b offset:x_off atIndex:3];
-        [enc setBuffer:q_buf offset:0 atIndex:4];
-        [enc setBuffer:k_buf offset:0 atIndex:5];
-        [enc setBuffer:(direct_v ? v_cache_buf : v_buf) offset:0 atIndex:6];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake((M + bm - 1) / bm, total_n_blks, 1)
-            threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+        fe.set_pso(pso);
+        fe.set_buf(lw.attn_q.buf, lw.attn_q.offset, 0);
+        fe.set_buf(lw.attn_k.buf, lw.attn_k.offset, 1);
+        fe.set_buf(lw.attn_v.buf, lw.attn_v.offset, 2);
+        fe.set_buf(x_f16_b, x_off, 3);
+        fe.set_buf(q_buf, 0, 4);
+        fe.set_buf(k_buf, 0, 5);
+        fe.set_buf(direct_v ? v_cache_buf : v_buf, 0, 6);
+        fe.set_params(&fp, sizeof(fp), 7);
+        fe.dispatch(MTLSizeMake((M + bm - 1) / bm, total_n_blks, 1),
+                    MTLSizeMake(tg_threads, 1, 1));
         return direct_v;
     }
 
-    void encode_gu_geglu_db_f16x(id<MTLComputeCommandEncoder> enc,
+    void encode_gu_geglu_db_f16x(FastEncoder& fe,
                                  const LayerWeights& lw,
                                  id<MTLBuffer> x_f16_b, size_t x_off,
                                  id<MTLBuffer> y_f16_b,
@@ -1106,16 +1231,42 @@ struct Gemma3Model::Impl {
                     ? (is_q4k ? pso_mma_db_64x64x32_8sg_gu_geglu_q4_k : pso_mma_db_64x64x32_8sg_gu_geglu_q8_0)
                     : (is_q4k ? pso_mma_db_64x64x32_gu_geglu_q4_k : pso_mma_db_64x64x32_gu_geglu_q8_0)));
 
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:lw.ffn_gate_up.buf offset:lw.ffn_gate_up.offset atIndex:0];
-        [enc setBuffer:x_f16_b offset:x_off atIndex:1];
-        [enc setBuffer:y_f16_b offset:0 atIndex:2];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((M + bm - 1) / bm, (N + 31) / 32, 1)
-            threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+        fe.set_pso(pso);
+        fe.set_buf(lw.ffn_gate_up.buf, lw.ffn_gate_up.offset, 0);
+        fe.set_buf(x_f16_b, x_off, 1);
+        fe.set_buf(y_f16_b, 0, 2);
+        fe.set_params(&mp, sizeof(mp), 3);
+        fe.dispatch(MTLSizeMake((M + bm - 1) / bm, (N + 31) / 32, 1),
+                    MTLSizeMake(tg_threads, 1, 1));
     }
 
-    // Run a single forward chunk [start_pos .. start_pos + n_tok - 1].
+    bool wait_pending_cb() {
+        if (!pending_cb) return true;
+        id<MTLCommandBuffer> cb = pending_cb;
+        pending_cb = nil;
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            std::fprintf(stderr, "[Metal Error] Async CommandBuffer failed: %s\n",
+                         cb.error.localizedDescription.UTF8String);
+            cached_tokens.clear();
+            pending_pos = -1;
+            return false;
+        }
+        if (pending_pos >= 0) {
+            const size_t p = static_cast<size_t>(pending_pos);
+            if (p == cached_tokens.size()) {
+                cached_tokens.push_back(pending_token_id);
+            } else if (p < cached_tokens.size()) {
+                cached_tokens.resize(p);
+                cached_tokens.push_back(pending_token_id);
+            }
+            pending_pos = -1;
+        }
+        return true;
+    }
+
+    // Run a single forward chunk [start_pos .. start_pos + n_tok - 1] inside ONE
+    // MTLCommandBuffer + ONE FastEncoder (when !prof).
     bool run_chunk(const Gemma3Config& cfg,
                    const int32_t* tok_ids,
                    uint32_t n_tok,
@@ -1123,8 +1274,10 @@ struct Gemma3Model::Impl {
                    bool compute_logits,
                    bool greedy_only = false,
                    int32_t forbid_eog0 = -1,
-                   int32_t forbid_eog1 = -1) {
+                   int32_t forbid_eog1 = -1,
+                   bool async_submit = false) {
         @autoreleasepool {
+            if (!wait_pending_cb()) return false;
             std::memcpy(tokens_buf.contents, tok_ids, n_tok * sizeof(int32_t));
             argmax_valid = false;
             argmax_used_atomic = false;
@@ -1135,26 +1288,37 @@ struct Gemma3Model::Impl {
             }
 
             const bool prof = runtime->profile_enabled();
+            const bool do_async = async_submit && !prof;
             id<MTLCommandQueue> queue = runtime->impl()->queue;
             id<MTLCommandBuffer> cb = nil;
-            id<MTLComputeCommandEncoder> enc = nil;
+            FastEncoder fe;
+            uint32_t total_dispatches = 0;
+
+            auto t_enc_start = std::chrono::steady_clock::now();
 
             auto begin_stage = [&]() {
                 if (prof || !cb) {
-                    cb = prof ? [queue commandBuffer] : [queue commandBufferWithUnretainedReferences];
-                    enc = [cb computeCommandEncoder];
+                    cb = (use_unretained_cb && !prof)
+                         ? [queue commandBufferWithUnretainedReferences]
+                         : [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = (enc_mode == 1 && !prof)
+                        ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                        : [cb computeCommandEncoder];
+                    fe.reset(e, (enc_mode == 1 && !prof), (param_mode == 1 && !prof),
+                             param_buf, param_base, 65536);
                 }
             };
             auto end_stage = [&](const char* tag) {
                 if (prof) {
-                    [enc endEncoding];
+                    total_dispatches += fe.dispatch_count;
+                    [fe.enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
                     double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
                     if (ms < 0.0) ms = 0.0;
                     runtime->record_profile(tag, ms);
                     cb = nil;
-                    enc = nil;
+                    fe.enc = nil;
                 }
             };
 
@@ -1162,87 +1326,33 @@ struct Gemma3Model::Impl {
             const uint32_t NH = static_cast<uint32_t>(cfg.n_heads);
             const uint32_t NKV = static_cast<uint32_t>(cfg.n_kv_heads);
             const uint32_t HD = static_cast<uint32_t>(cfg.head_dim);
-
-            // 1. Token Embedding Lookup + Scale + Initial Layer 0 RMSNorm (Fused for decode!)
             const bool use_db_f16x = (mma_mode >= 4);
             const bool dec_f16x = (n_tok == 1 && H == 2560 && decode_f16x != 0);
-            if (n_tok == 1 && H == 2560 && !dec_f16x && norm_640 != 0) {
-                begin_stage();
-                {
-                    EmbedParams ep{1, H, 5, std::sqrt(static_cast<float>(H))};
-                    RMSNormParams np{H, cfg.rms_norm_eps};
-                    id<MTLComputePipelineState> pso = (token_embd.type == GGMLType::Q6_K)
-                                                      ? pso_embed_rmsnorm_q6_k_d2560 : pso_embed_rmsnorm_q8_0_d2560;
-                    [enc setComputePipelineState:pso];
-                    [enc setBuffer:token_embd.buf offset:token_embd.offset atIndex:0];
-                    [enc setBuffer:tokens_buf offset:0 atIndex:1];
-                    [enc setBuffer:layers[0].attn_norm.buf offset:layers[0].attn_norm.offset atIndex:2];
-                    [enc setBuffer:x_buf offset:0 atIndex:3];
-                    [enc setBuffer:norm_buf offset:0 atIndex:4];
-                    [enc setBytes:&ep length:sizeof(ep) atIndex:5];
-                    [enc setBytes:&np length:sizeof(np) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(160, 1, 1)];
-                }
-                end_stage("01_embed_rmsnorm");
-            } else {
-                begin_stage();
-                {
-                    const uint32_t n_k2 = (H + 511) / 512;
-                    EmbedParams ep{n_tok, H, n_k2, std::sqrt(static_cast<float>(H))};
-                    id<MTLComputePipelineState> pso = (token_embd.type == GGMLType::Q6_K)
-                                                      ? pso_embed_q6_k : pso_embed_q8_0;
-                    [enc setComputePipelineState:pso];
-                    [enc setBuffer:token_embd.buf offset:token_embd.offset atIndex:0];
-                    [enc setBuffer:tokens_buf offset:0 atIndex:1];
-                    [enc setBuffer:x_buf offset:0 atIndex:2];
-                    [enc setBytes:&ep length:sizeof(ep) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_k2, n_tok, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                }
-                end_stage("01_embed");
 
-                begin_stage();
-                {
-                    RMSNormParams np{H, cfg.rms_norm_eps};
-                    if (use_db_f16x && n_tok >= 8) {
-                        [enc setComputePipelineState:pso_rmsnorm_f16];
-                        [enc setBuffer:x_buf offset:0 atIndex:0];
-                        [enc setBuffer:layers[0].attn_norm.buf offset:layers[0].attn_norm.offset atIndex:1];
-                        [enc setBuffer:x_f16_buf offset:0 atIndex:2];
-                        [enc setBytes:&np length:sizeof(np) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_tok, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    } else if (dec_f16x) {
-                        [enc setComputePipelineState:pso_rmsnorm_d2560_640t_f16];
-                        [enc setBuffer:x_buf offset:0 atIndex:0];
-                        [enc setBuffer:layers[0].attn_norm.buf offset:layers[0].attn_norm.offset atIndex:1];
-                        [enc setBuffer:x_f16_buf offset:0 atIndex:2];
-                        [enc setBytes:&np length:sizeof(np) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(640, 1, 1)];
-                    } else if (n_tok == 1 && H == 2560 && norm_640 != 0) {
-                        [enc setComputePipelineState:pso_rmsnorm_d2560_640t];
-                        [enc setBuffer:x_buf offset:0 atIndex:0];
-                        [enc setBuffer:layers[0].attn_norm.buf offset:layers[0].attn_norm.offset atIndex:1];
-                        [enc setBuffer:norm_buf offset:0 atIndex:2];
-                        [enc setBytes:&np length:sizeof(np) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(640, 1, 1)];
-                    } else {
-                        [enc setComputePipelineState:pso_rmsnorm];
-                        [enc setBuffer:x_buf offset:0 atIndex:0];
-                        [enc setBuffer:layers[0].attn_norm.buf offset:layers[0].attn_norm.offset atIndex:1];
-                        [enc setBuffer:norm_buf offset:0 atIndex:2];
-                        [enc setBytes:&np length:sizeof(np) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_tok, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    }
+            // 1. Fused Token Embedding Lookup + Scale + Initial Layer 0 RMSNorm (1 dispatch for BOTH decode & prefill!)
+            begin_stage();
+            {
+                const uint32_t n_k2 = (H + 511) / 512;
+                const bool out_f16 = (use_db_f16x && n_tok >= 8) || dec_f16x;
+                EmbedRMSNormParams ep{n_tok, H, n_k2, std::sqrt(static_cast<float>(H)), cfg.rms_norm_eps};
+                id<MTLComputePipelineState> pso = nil;
+                if (token_embd.type == GGMLType::Q6_K) {
+                    pso = out_f16 ? pso_embed_rmsnorm_q6_k_f16 : pso_embed_rmsnorm_q6_k_f32;
+                } else {
+                    pso = out_f16 ? pso_embed_rmsnorm_q8_0_f16 : pso_embed_rmsnorm_q8_0_f32;
                 }
-                end_stage("02_init_attn_norm");
+                fe.set_pso(pso);
+                fe.set_buf(token_embd.buf, token_embd.offset, 0);
+                fe.set_buf(tokens_buf, 0, 1);
+                fe.set_buf(x_buf, 0, 2);
+                fe.set_buf(layers[0].attn_norm.buf, layers[0].attn_norm.offset, 3);
+                fe.set_buf(out_f16 ? x_f16_buf : norm_buf, 0, 4);
+                fe.set_params(&ep, sizeof(ep), 5);
+                fe.dispatch(MTLSizeMake(n_tok, 1, 1), MTLSizeMake(32 * n_k2, 1, 1));
             }
+            end_stage("01_embed_rmsnorm");
 
-            // 2. Transformer Layers
+            // 2. Transformer Layers (0..33)
             for (int il = 0; il < cfg.n_layers; ++il) {
                 const auto& lw = layers[il];
                 const bool is_global = cfg.is_global_layer(il);
@@ -1267,196 +1377,254 @@ struct Gemma3Model::Impl {
                     FusedQKVParams fp{Nq, Nk, Nv, K, n_k2, start_pos, kv_stride_slots, direct_v ? 1u : 0u};
                     const uint32_t total_tiles = (Nq + 3) / 4 + (Nk + 3) / 4 + (Nv + 3) / 4;
                     const uint32_t eff_sk = std::min(sk_qkv, std::min(8u, n_k2));
-                    [enc setComputePipelineState:pso];
-                    [enc setBuffer:lw.attn_q.buf offset:lw.attn_q.offset atIndex:0];
-                    [enc setBuffer:lw.attn_k.buf offset:lw.attn_k.offset atIndex:1];
-                    [enc setBuffer:lw.attn_v.buf offset:lw.attn_v.offset atIndex:2];
-                    [enc setBuffer:x_f16_buf offset:0 atIndex:3];
-                    [enc setBuffer:q_buf offset:0 atIndex:4];
-                    [enc setBuffer:k_buf offset:0 atIndex:5];
-                    [enc setBuffer:(direct_v ? v_cache[il] : v_buf) offset:0 atIndex:6];
-                    [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(total_tiles, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32 * eff_sk, 1, 1)];
+                    fe.set_pso(pso);
+                    fe.set_buf(lw.attn_q.buf, lw.attn_q.offset, 0);
+                    fe.set_buf(lw.attn_k.buf, lw.attn_k.offset, 1);
+                    fe.set_buf(lw.attn_v.buf, lw.attn_v.offset, 2);
+                    fe.set_buf(x_f16_buf, 0, 3);
+                    fe.set_buf(q_buf, 0, 4);
+                    fe.set_buf(k_buf, 0, 5);
+                    fe.set_buf(direct_v ? v_cache[il] : v_buf, 0, 6);
+                    fe.set_params(&fp, sizeof(fp), 7);
+                    fe.dispatch(MTLSizeMake(total_tiles, 1, 1), MTLSizeMake(32 * eff_sk, 1, 1));
                     v_written_directly = direct_v;
                     end_stage("03_qkv_fused");
                 } else if (n_tok == 1) {
                     begin_stage();
-                    v_written_directly = encode_fused_qkv(enc, lw, norm_buf, 0, v_cache[il], start_pos);
+                    v_written_directly = encode_fused_qkv(fe, lw, norm_buf, 0, v_cache[il], start_pos);
                     end_stage("03_qkv_fused");
                 } else if (use_db_f16x && n_tok >= 8) {
                     begin_stage();
-                    v_written_directly = encode_fused_qkv_prefill_f16x(enc, lw, x_f16_buf, 0, v_cache[il], start_pos, n_tok);
+                    v_written_directly = encode_fused_qkv_prefill_f16x(fe, lw, x_f16_buf, 0, v_cache[il], start_pos, n_tok);
                     end_stage("03_qkv_fused_mma");
                 } else {
                     begin_stage();
-                    encode_matmul(enc, lw.attn_q, norm_buf, 0, q_buf, 0, n_tok);
+                    encode_matmul(fe, lw.attn_q, norm_buf, 0, q_buf, 0, n_tok);
                     end_stage("03_q_proj");
 
                     begin_stage();
-                    encode_matmul(enc, lw.attn_k, norm_buf, 0, k_buf, 0, n_tok);
+                    encode_matmul(fe, lw.attn_k, norm_buf, 0, k_buf, 0, n_tok);
                     end_stage("04_k_proj");
 
                     begin_stage();
-                    encode_matmul(enc, lw.attn_v, norm_buf, 0, v_buf, 0, n_tok);
+                    encode_matmul(fe, lw.attn_v, norm_buf, 0, v_buf, 0, n_tok);
                     end_stage("05_v_proj");
                 }
 
                 const bool is_q8_kv = (kv_quant == KVQuantType::Q8_0);
-                const bool use_fa2_d64 = (fa_prefill == 2 && n_tok >= 8);
+                const bool last_layer_skip = !compute_logits && (il == cfg.n_layers - 1);
                 const bool last_layer_trim = compute_logits && (il == cfg.n_layers - 1) && (n_tok > 1);
+                const bool use_fa2_hm = ((fa_prefill == 2 || fa_prefill == 5) && n_tok >= 8 && !last_layer_trim && !last_layer_skip);
                 const uint32_t eff_tok = last_layer_trim ? 1u : n_tok;
-                const bool attn_direct_f16_out = use_fa2_d64 && use_db_f16x && (eff_tok >= 8);
+                const bool attn_direct_f16_out = use_fa2_hm && use_db_f16x && (eff_tok >= 8);
                 const float scale_log2e = cfg.attn_scale * kLog2E;
+                const uint32_t q_mode = last_layer_skip ? 2u : (last_layer_trim ? 1u : 0u);
 
                 // 2b. Fused QK-Norm + NeoX RoPE (Precomputed inv_freq) + Head-Major KV Store (+ FP16 Q for FA2)
                 begin_stage();
                 {
                     id<MTLBuffer> inv_freq_buf = is_global ? rope_inv_freq_global_buf : rope_inv_freq_local_buf;
                     QKRopeKVParams qp{start_pos, n_tok, NH, NKV, HD, kv_stride_slots,
-                                      v_written_directly ? 1u : 0u, cfg.rms_norm_eps, scale_log2e};
-                    const bool use_tok_fused = use_fa2_d64 && (qk_fused_prefill != 0) && (n_tok >= 64);
+                                      v_written_directly ? 1u : 0u, q_mode, cfg.rms_norm_eps, scale_log2e};
+                    const bool use_tok_fused = (use_fa2_hm || last_layer_trim || last_layer_skip)
+                                               && (qk_fused_prefill != 0) && (n_tok >= 64);
                     id<MTLComputePipelineState> pso = nil;
                     if (use_tok_fused) {
                         pso = is_q8_kv ? pso_qk_rope_kv_prefill_q8 : pso_qk_rope_kv_prefill_f16;
-                    } else if (use_fa2_d64) {
+                    } else if (use_fa2_hm) {
                         pso = is_q8_kv ? pso_qk_rope_kv_q8_q16 : pso_qk_rope_kv_f16_q16;
                     } else {
                         pso = is_q8_kv ? pso_qk_rope_kv_q8_q32 : pso_qk_rope_kv_f16_q32;
                     }
-                    [enc setComputePipelineState:pso];
-                    [enc setBuffer:q_buf offset:0 atIndex:0];
-                    [enc setBuffer:k_buf offset:0 atIndex:1];
-                    [enc setBuffer:v_buf offset:0 atIndex:2];
-                    [enc setBuffer:lw.attn_q_norm.buf offset:lw.attn_q_norm.offset atIndex:3];
-                    [enc setBuffer:lw.attn_k_norm.buf offset:lw.attn_k_norm.offset atIndex:4];
-                    [enc setBuffer:k_cache[il] offset:0 atIndex:5];
-                    [enc setBuffer:v_cache[il] offset:0 atIndex:6];
-                    [enc setBuffer:inv_freq_buf offset:0 atIndex:7];
-                    [enc setBuffer:q_f16_buf offset:0 atIndex:8];
-                    [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+                    fe.set_pso(pso);
+                    fe.set_buf(q_buf, 0, 0);
+                    fe.set_buf(k_buf, 0, 1);
+                    fe.set_buf(v_buf, 0, 2);
+                    fe.set_buf(lw.attn_q_norm.buf, lw.attn_q_norm.offset, 3);
+                    fe.set_buf(lw.attn_k_norm.buf, lw.attn_k_norm.offset, 4);
+                    fe.set_buf(k_cache[il], 0, 5);
+                    fe.set_buf(v_cache[il], 0, 6);
+                    fe.set_buf(inv_freq_buf, 0, 7);
+                    fe.set_buf(q_f16_buf, 0, 8);
+                    fe.set_params(&qp, sizeof(qp), 9);
                     if (use_tok_fused) {
-                        [enc dispatchThreadgroups:MTLSizeMake(n_tok, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        fe.dispatch(MTLSizeMake(n_tok, 1, 1), MTLSizeMake(32, 1, 1));
                     } else {
                         const uint32_t head_tgs = v_written_directly ? (NH + NKV) : (NH + 2 * NKV);
-                        [enc dispatchThreadgroups:MTLSizeMake(head_tgs, n_tok, 1)
-                            threadsPerThreadgroup:MTLSizeMake(HD / 2, 1, 1)];
+                        fe.dispatch(MTLSizeMake(head_tgs, n_tok, 1), MTLSizeMake(HD / 2, 1, 1));
                     }
                 }
                 end_stage("06_qk_norm_rope_kv");
+
+                // Skip layer 33 attention/O/FFN completely on non-final prefill chunks (KV cache already populated!)
+                if (last_layer_skip) {
+                    break;
+                }
 
                 // 2c. Scaled Dot-Product GQA-2 Attention (Head-Major FP16 / Q8_0 KV)
                 begin_stage();
                 {
                     uint32_t swa = is_global ? 0u : static_cast<uint32_t>(cfg.sliding_window);
-                    if (n_tok == 1) {
-                        uint32_t k_start = (swa > 0 && start_pos >= swa) ? (start_pos - swa + 1) : 0;
-                        uint32_t kv_len = start_pos - k_start + 1;
-                        uint32_t num_splits = (kv_len <= 64)
-                                              ? 1u
-                                              : std::min(kMaxAttnSplits, (kv_len + 31u) / 32u);
-                        SplitKAttnParams ap{start_pos, NH, NKV, HD, swa, num_splits, kv_stride_slots, scale_log2e};
-                        [enc setComputePipelineState:(is_q8_kv ? pso_attn_splitk_s1_q8 : pso_attn_splitk_s1_f16)];
-                        [enc setBuffer:q_buf offset:0 atIndex:0];
-                        [enc setBuffer:k_cache[il] offset:0 atIndex:1];
-                        [enc setBuffer:v_cache[il] offset:0 atIndex:2];
-                        [enc setBuffer:attn_out_buf offset:0 atIndex:3];
-                        [enc setBuffer:attn_partial_ml_buf offset:0 atIndex:4];
-                        [enc setBuffer:attn_partial_o_buf offset:0 atIndex:5];
-                        [enc setBytes:&ap length:sizeof(ap) atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(NKV, num_splits, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (n_tok == 1 || last_layer_trim) {
+                        const uint32_t q_pos = start_pos + (last_layer_trim ? (n_tok - 1u) : 0u);
+                        const size_t q_off_bytes = last_layer_trim
+                                                   ? (size_t(n_tok - 1u) * NH * HD * sizeof(float))
+                                                   : 0u;
+                        const uint32_t k_start = (swa > 0u && q_pos >= swa) ? (q_pos - swa + 1u) : 0u;
+                        const uint32_t kv_len = q_pos - k_start + 1u;
 
-                        if (num_splits > 1) {
-                            [enc setComputePipelineState:pso_attn_splitk_s2];
-                            [enc setBuffer:attn_partial_ml_buf offset:0 atIndex:0];
-                            [enc setBuffer:attn_partial_o_buf offset:0 atIndex:1];
-                            [enc setBuffer:attn_out_buf offset:0 atIndex:2];
-                            [enc setBytes:&ap length:sizeof(ap) atIndex:3];
-                            [enc dispatchThreadgroups:MTLSizeMake(NH, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        if (decode_attn_mode == 0) {
+                            const uint32_t num_splits = (kv_len <= 64u)
+                                                        ? 1u
+                                                        : std::min(32u, (kv_len + 31u) / 32u);
+                            SplitKAttnParams ap{q_pos, NH, NKV, HD, swa, num_splits, kv_stride_slots, scale_log2e};
+                            fe.set_pso(is_q8_kv ? pso_attn_splitk_s1_q8 : pso_attn_splitk_s1_f16);
+                            fe.set_buf(q_buf, q_off_bytes, 0);
+                            fe.set_buf(k_cache[il], 0, 1);
+                            fe.set_buf(v_cache[il], 0, 2);
+                            fe.set_buf(attn_out_buf, 0, 3);
+                            fe.set_buf(attn_partial_ml_buf, 0, 4);
+                            fe.set_buf(attn_partial_o_buf, 0, 5);
+                            fe.set_params(&ap, sizeof(ap), 6);
+                            fe.dispatch(MTLSizeMake(NKV, num_splits, 1), MTLSizeMake(128, 1, 1));
+
+                            if (num_splits > 1u) {
+                                fe.set_pso(pso_attn_splitk_s2);
+                                fe.set_buf(attn_partial_ml_buf, 0, 0);
+                                fe.set_buf(attn_partial_o_buf, 0, 1);
+                                fe.set_buf(attn_out_buf, 0, 2);
+                                fe.set_params(&ap, sizeof(ap), 3);
+                                fe.dispatch(MTLSizeMake(NH, 1, 1), MTLSizeMake(32, 1, 1));
+                            }
+                        } else if (decode_single_thresh > 0u && kv_len <= decode_single_thresh) {
+                            // Single-launch 8-TG decode (2x cores active vs 4-TG GQA-2, ZERO Stage 2!)
+                            const uint32_t nsg = std::min(decode_single_nsg, std::max(1u, (kv_len + 3u) / 4u));
+                            SplitKAttnParams ap{q_pos, NH, NKV, HD, swa, 1u, kv_stride_slots, scale_log2e};
+                            fe.set_pso(is_q8_kv ? pso_attn_single_8tg_q8 : pso_attn_single_8tg_f16);
+                            fe.set_buf(q_buf, q_off_bytes, 0);
+                            fe.set_buf(k_cache[il], 0, 1);
+                            fe.set_buf(v_cache[il], 0, 2);
+                            fe.set_buf(attn_out_buf, 0, 3);
+                            fe.set_params(&ap, sizeof(ap), 4);
+                            fe.dispatch(MTLSizeMake(NH, 1, 1), MTLSizeMake(32u * nsg, 1, 1));
+                        } else {
+                            const uint32_t s1_nsg = std::min(4u, std::max(2u, decode_nsg));
+                            uint32_t num_splits = std::max(1u, std::min(kMaxAttnSplits,
+                                                           (kv_len + decode_split_div - 1u) / decode_split_div));
+                            if (num_splits == 1u && kv_len > 32u) num_splits = 2u;
+
+                            SplitKAttnParams ap{q_pos, NH, NKV, HD, swa, num_splits, kv_stride_slots, scale_log2e};
+                            fe.set_pso(is_q8_kv ? pso_attn_splitk_s1_nsg_q8 : pso_attn_splitk_s1_nsg_f16);
+                            fe.set_buf(q_buf, q_off_bytes, 0);
+                            fe.set_buf(k_cache[il], 0, 1);
+                            fe.set_buf(v_cache[il], 0, 2);
+                            fe.set_buf(attn_out_buf, 0, 3);
+                            fe.set_buf(attn_partial_ml_buf, 0, 4);
+                            fe.set_buf(attn_partial_o_buf, 0, 5);
+                            fe.set_params(&ap, sizeof(ap), 6);
+                            fe.dispatch(MTLSizeMake(NKV, num_splits, 1), MTLSizeMake(32u * s1_nsg, 1, 1));
+
+                            if (num_splits > 1u) {
+                                fe.set_pso(pso_attn_splitk_s2_fast);
+                                fe.set_buf(attn_partial_ml_buf, 0, 0);
+                                fe.set_buf(attn_partial_o_buf, 0, 1);
+                                fe.set_buf(attn_out_buf, 0, 2);
+                                fe.set_params(&ap, sizeof(ap), 3);
+                                fe.dispatch(MTLSizeMake(NH, 2, 1), MTLSizeMake(128, 1, 1));
+                            }
                         }
-                    } else if (use_fa2_d64) {
+                    } else if (use_fa2_hm) {
                         PrefillAttnParams ap{start_pos, n_tok, NH, NKV, HD, swa, kv_stride_slots, scale_log2e};
-                        id<MTLComputePipelineState> pso = is_q8_kv
-                            ? (attn_direct_f16_out ? pso_attn_prefill_fa2_d64_q8kv_of16 : pso_attn_prefill_fa2_d64_q8kv_of32)
-                            : (attn_direct_f16_out ? pso_attn_prefill_fa2_d64_f16kv_of16 : pso_attn_prefill_fa2_d64_f16kv_of32);
-                        [enc setComputePipelineState:pso];
-                        [enc setBuffer:q_f16_buf offset:0 atIndex:0];
-                        [enc setBuffer:k_cache[il] offset:0 atIndex:1];
-                        [enc setBuffer:v_cache[il] offset:0 atIndex:2];
-                        [enc setBuffer:(attn_direct_f16_out ? x_f16_buf : attn_out_buf) offset:0 atIndex:3];
-                        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                        [enc dispatchThreadgroups:MTLSizeMake(NKV, (n_tok + 7) / 8, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        id<MTLComputePipelineState> pso = nil;
+                        if (fa_prefill == 5) {
+                            pso = is_q8_kv
+                                ? (attn_direct_f16_out ? pso_attn_prefill_fa2_sq_d64_q8kv_of16 : pso_attn_prefill_fa2_sq_d64_q8kv_of32)
+                                : (attn_direct_f16_out ? pso_attn_prefill_fa2_sq_d64_f16kv_of16 : pso_attn_prefill_fa2_sq_d64_f16kv_of32);
+                        } else {
+                            pso = is_q8_kv
+                                ? (attn_direct_f16_out ? pso_attn_prefill_fa2_d64_q8kv_of16 : pso_attn_prefill_fa2_d64_q8kv_of32)
+                                : (attn_direct_f16_out ? pso_attn_prefill_fa2_d64_f16kv_of16 : pso_attn_prefill_fa2_d64_f16kv_of32);
+                        }
+                        fe.set_pso(pso);
+                        fe.set_buf(q_f16_buf, 0, 0);
+                        fe.set_buf(k_cache[il], 0, 1);
+                        fe.set_buf(v_cache[il], 0, 2);
+                        fe.set_buf(attn_direct_f16_out ? x_f16_buf : attn_out_buf, 0, 3);
+                        fe.set_params(&ap, sizeof(ap), 4);
+                        fe.dispatch(MTLSizeMake(NKV, (n_tok + 7) / 8, 1), MTLSizeMake(128, 1, 1));
                     } else if (fa_prefill == 1 && n_tok >= 8 && !is_q8_kv) {
                         PrefillAttnParams ap{start_pos, n_tok, NH, NKV, HD, swa, kv_stride_slots, scale_log2e};
-                        [enc setComputePipelineState:pso_attn_prefill_fa];
-                        [enc setBuffer:q_buf offset:0 atIndex:0];
-                        [enc setBuffer:k_cache[il] offset:0 atIndex:1];
-                        [enc setBuffer:v_cache[il] offset:0 atIndex:2];
-                        [enc setBuffer:attn_out_buf offset:0 atIndex:3];
-                        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                        [enc dispatchThreadgroups:MTLSizeMake(NKV, (n_tok + 15) / 16, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        fe.set_pso(pso_attn_prefill_fa);
+                        fe.set_buf(q_buf, 0, 0);
+                        fe.set_buf(k_cache[il], 0, 1);
+                        fe.set_buf(v_cache[il], 0, 2);
+                        fe.set_buf(attn_out_buf, 0, 3);
+                        fe.set_params(&ap, sizeof(ap), 4);
+                        fe.dispatch(MTLSizeMake(NKV, (n_tok + 15) / 16, 1), MTLSizeMake(128, 1, 1));
                     } else {
                         PrefillAttnParams ap{start_pos, n_tok, NH, NKV, HD, swa, kv_stride_slots, scale_log2e};
-                        [enc setComputePipelineState:(is_q8_kv ? pso_attn_prefill_gqa2_q8 : pso_attn_prefill_gqa2_f16)];
-                        [enc setBuffer:q_buf offset:0 atIndex:0];
-                        [enc setBuffer:k_cache[il] offset:0 atIndex:1];
-                        [enc setBuffer:v_cache[il] offset:0 atIndex:2];
-                        [enc setBuffer:attn_out_buf offset:0 atIndex:3];
-                        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                        [enc dispatchThreadgroups:MTLSizeMake(NKV, (n_tok + 3) / 4, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        fe.set_pso(is_q8_kv ? pso_attn_prefill_gqa2_q8 : pso_attn_prefill_gqa2_f16);
+                        fe.set_buf(q_buf, 0, 0);
+                        fe.set_buf(k_cache[il], 0, 1);
+                        fe.set_buf(v_cache[il], 0, 2);
+                        fe.set_buf(attn_out_buf, 0, 3);
+                        fe.set_params(&ap, sizeof(ap), 4);
+                        fe.dispatch(MTLSizeMake(NKV, (n_tok + 3) / 4, 1), MTLSizeMake(128, 1, 1));
                     }
                 }
                 end_stage("09_attention");
 
-                const size_t attn_off = last_layer_trim ? (size_t(n_tok - 1) * NH * HD * sizeof(float)) : 0;
+                const size_t attn_off = 0; // last_layer_trim decode kernel writes directly to offset 0!
                 const size_t x_off    = last_layer_trim ? (size_t(n_tok - 1) * H * sizeof(float)) : 0;
 
                 // 2d. Attention Output Projection (zero-cast when FA2 wrote FP16 directly into x_f16_buf!)
                 begin_stage();
                 if (use_db_f16x && eff_tok >= 8) {
                     if (!attn_direct_f16_out) {
-                        encode_cast_f32_to_f16(enc, attn_out_buf, attn_off, x_f16_buf, 0, eff_tok * NH * HD);
+                        encode_cast_f32_to_f16(fe, attn_out_buf, attn_off, x_f16_buf, 0, eff_tok * NH * HD);
                     }
-                    encode_matmul_db_f16x(enc, lw.attn_output, x_f16_buf, 0, proj_buf, 0, eff_tok, true);
+                    encode_matmul_db_f16x(fe, lw.attn_output, x_f16_buf, 0, proj_buf, 0, eff_tok, true);
                 } else if (eff_tok == 1) {
-                    encode_matvec_decode(enc, lw.attn_output, attn_out_buf, attn_off, proj_buf, 0, o_mode, sk_o);
+                    id<MTLComputePipelineState> fcv_o = nil;
+                    if (use_fcv) {
+                        switch (lw.attn_output.type) {
+                            case GGMLType::Q4_K: fcv_o = pso_matvec_o_q4_k_sk; break;
+                            case GGMLType::Q6_K: fcv_o = pso_matvec_o_q6_k_sk; break;
+                            case GGMLType::Q8_0: fcv_o = pso_matvec_o_q8_0_sk; break;
+                            default: break;
+                        }
+                    }
+                    encode_matvec_decode(fe, lw.attn_output, attn_out_buf, attn_off, proj_buf, 0, o_mode, sk_o, fcv_o);
                 } else {
-                    encode_matmul(enc, lw.attn_output, attn_out_buf, attn_off, proj_buf, 0, eff_tok, sk_o);
+                    encode_matmul(fe, lw.attn_output, attn_out_buf, attn_off, proj_buf, 0, eff_tok, sk_o);
                 }
                 end_stage("10_o_proj");
 
-                // 2e. Fused float4 Post-Attention Norm + Residual Add + Pre-FFN Norm
+                // 2e. Fused float4 Post-Attention Norm + Residual Add + Pre-FFN Norm (640t zero-loop on decode!)
                 begin_stage();
                 {
                     RMSNormParams np{H, cfg.rms_norm_eps};
                     const bool out_f16 = (use_db_f16x && eff_tok >= 8);
                     const bool use_640_f16 = (!out_f16 && eff_tok == 1 && dec_f16x);
                     const bool use_640 = (!out_f16 && !use_640_f16 && eff_tok == 1 && H == 2560 && norm_640 != 0);
-                    [enc setComputePipelineState:(out_f16 ? pso_post_norm_add_rmsnorm_f16
-                                                  : (use_640_f16 ? pso_post_norm_add_rmsnorm_d2560_640t_f16
-                                                  : (use_640 ? pso_post_norm_add_rmsnorm_d2560_640t : pso_post_norm_add_rmsnorm)))];
-                    [enc setBuffer:proj_buf offset:0 atIndex:0];
-                    [enc setBuffer:lw.post_attn_norm.buf offset:lw.post_attn_norm.offset atIndex:1];
-                    [enc setBuffer:x_buf offset:x_off atIndex:2];
-                    [enc setBuffer:lw.ffn_norm.buf offset:lw.ffn_norm.offset atIndex:3];
-                    [enc setBuffer:((out_f16 || use_640_f16) ? x_f16_buf : norm_buf) offset:0 atIndex:4];
-                    [enc setBytes:&np length:sizeof(np) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(eff_tok, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake((use_640 || use_640_f16) ? 640u : 128u, 1, 1)];
+                    fe.set_pso(out_f16 ? pso_post_norm_add_rmsnorm_f16
+                               : (use_640_f16 ? pso_post_norm_add_rmsnorm_d2560_640t_f16
+                               : (use_640 ? pso_post_norm_add_rmsnorm_d2560_640t : pso_post_norm_add_rmsnorm)));
+                    fe.set_buf(proj_buf, 0, 0);
+                    fe.set_buf(lw.post_attn_norm.buf, lw.post_attn_norm.offset, 1);
+                    fe.set_buf(x_buf, x_off, 2);
+                    fe.set_buf(lw.ffn_norm.buf, lw.ffn_norm.offset, 3);
+                    fe.set_buf((out_f16 || use_640_f16) ? x_f16_buf : norm_buf, 0, 4);
+                    fe.set_params(&np, sizeof(np), 5);
+                    fe.dispatch(MTLSizeMake(eff_tok, 1, 1),
+                                MTLSizeMake((use_640 || use_640_f16) ? 640u : 128u, 1, 1));
                 }
                 end_stage("11_post_attn_fused_norm");
 
                 // 2f. Fused Interleaved Gate + Up + GeGLU (BOTH decode & prefill!)
                 begin_stage();
                 if (use_db_f16x && eff_tok >= 8) {
-                    // Reads x_f16_buf directly (zero cast!) and writes FP16 directly into gate_buf!
-                    encode_gu_geglu_db_f16x(enc, lw, x_f16_buf, 0, gate_buf, eff_tok);
+                    encode_gu_geglu_db_f16x(fe, lw, x_f16_buf, 0, gate_buf, eff_tok);
                 } else if (eff_tok == 1 && dec_f16x) {
                     const uint32_t N = static_cast<uint32_t>(lw.ffn_gate_up.ne1);
                     const uint32_t K = static_cast<uint32_t>(lw.ffn_gate_up.ne0);
@@ -1466,22 +1634,21 @@ struct Gemma3Model::Impl {
                     const uint32_t eff_sk = std::min(sk_gu, std::min(8u, n_k2));
                     id<MTLComputePipelineState> pso = (lw.ffn_gate_up.type == GGMLType::Q4_K)
                                                       ? pso_gu_geglu_q4_k_sk_f16x : pso_gu_geglu_q8_0_sk_f16x;
-                    [enc setComputePipelineState:pso];
-                    [enc setBuffer:lw.ffn_gate_up.buf offset:lw.ffn_gate_up.offset atIndex:0];
-                    [enc setBuffer:x_f16_buf offset:0 atIndex:1];
-                    [enc setBuffer:gate_buf offset:0 atIndex:2];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32 * eff_sk, 1, 1)];
+                    fe.set_pso(pso);
+                    fe.set_buf(lw.ffn_gate_up.buf, lw.ffn_gate_up.offset, 0);
+                    fe.set_buf(x_f16_buf, 0, 1);
+                    fe.set_buf(gate_buf, 0, 2);
+                    fe.set_params(&mp, sizeof(mp), 3);
+                    fe.dispatch(MTLSizeMake(n_tiles, 1, 1), MTLSizeMake(32 * eff_sk, 1, 1));
                 } else {
-                    encode_interleaved_gate_up_geglu(enc, lw, norm_buf, 0, eff_tok);
+                    encode_interleaved_gate_up_geglu(fe, lw, norm_buf, 0, eff_tok);
                 }
                 end_stage("13_ffn_gate_up_geglu");
 
-                // 2g. FFN Down Projection (Intra-TG Split-K or 1r/SG for decode!)
+                // 2g. FFN Down Projection (Intra-TG Split-K with FCV specialization!)
                 begin_stage();
                 if (use_db_f16x && eff_tok >= 8) {
-                    encode_matmul_db_f16x(enc, lw.ffn_down, gate_buf, 0, proj_buf, 0, eff_tok, false);
+                    encode_matmul_db_f16x(fe, lw.ffn_down, gate_buf, 0, proj_buf, 0, eff_tok, false);
                 } else if (eff_tok == 1 && dec_f16x) {
                     const uint32_t N = static_cast<uint32_t>(lw.ffn_down.ne1);
                     const uint32_t K = static_cast<uint32_t>(lw.ffn_down.ne0);
@@ -1496,17 +1663,25 @@ struct Gemma3Model::Impl {
                         case GGMLType::Q8_0: pso = pso_matvec_q8_0_sk_f16x; break;
                         default: break;
                     }
-                    [enc setComputePipelineState:pso];
-                    [enc setBuffer:lw.ffn_down.buf offset:lw.ffn_down.offset atIndex:0];
-                    [enc setBuffer:gate_buf offset:0 atIndex:1];
-                    [enc setBuffer:proj_buf offset:0 atIndex:2];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32 * eff_sk, 1, 1)];
+                    fe.set_pso(pso);
+                    fe.set_buf(lw.ffn_down.buf, lw.ffn_down.offset, 0);
+                    fe.set_buf(gate_buf, 0, 1);
+                    fe.set_buf(proj_buf, 0, 2);
+                    fe.set_params(&mp, sizeof(mp), 3);
+                    fe.dispatch(MTLSizeMake(n_tiles, 1, 1), MTLSizeMake(32 * eff_sk, 1, 1));
                 } else if (eff_tok == 1) {
-                    encode_matvec_decode(enc, lw.ffn_down, gate_buf, 0, proj_buf, 0, down_mode, sk_down);
+                    id<MTLComputePipelineState> fcv_down = nil;
+                    if (use_fcv) {
+                        switch (lw.ffn_down.type) {
+                            case GGMLType::Q4_K: fcv_down = pso_matvec_down_q4_k_sk; break;
+                            case GGMLType::Q6_K: fcv_down = pso_matvec_down_q6_k_sk; break;
+                            case GGMLType::Q8_0: fcv_down = pso_matvec_down_q8_0_sk; break;
+                            default: break;
+                        }
+                    }
+                    encode_matvec_decode(fe, lw.ffn_down, gate_buf, 0, proj_buf, 0, down_mode, sk_down, fcv_down);
                 } else {
-                    encode_matmul(enc, lw.ffn_down, gate_buf, 0, proj_buf, 0, eff_tok, sk_down);
+                    encode_matmul(fe, lw.ffn_down, gate_buf, 0, proj_buf, 0, eff_tok, sk_down);
                 }
                 end_stage("16_ffn_down");
 
@@ -1519,31 +1694,30 @@ struct Gemma3Model::Impl {
                         const bool out_f16 = (il + 1 < cfg.n_layers) && use_db_f16x && (eff_tok >= 8);
                         const bool use_640_f16 = (!out_f16 && (il + 1 < cfg.n_layers) && eff_tok == 1 && dec_f16x);
                         const bool use_640 = (!out_f16 && !use_640_f16 && eff_tok == 1 && H == 2560 && norm_640 != 0);
-                        [enc setComputePipelineState:(out_f16 ? pso_post_norm_add_rmsnorm_f16
-                                                      : (use_640_f16 ? pso_post_norm_add_rmsnorm_d2560_640t_f16
-                                                      : (use_640 ? pso_post_norm_add_rmsnorm_d2560_640t : pso_post_norm_add_rmsnorm)))];
-                        [enc setBuffer:proj_buf offset:0 atIndex:0];
-                        [enc setBuffer:lw.post_ffw_norm.buf offset:lw.post_ffw_norm.offset atIndex:1];
-                        [enc setBuffer:x_buf offset:x_off atIndex:2];
-                        [enc setBuffer:next_norm.buf offset:next_norm.offset atIndex:3];
-                        [enc setBuffer:((out_f16 || use_640_f16) ? x_f16_buf : norm_buf) offset:0 atIndex:4];
-                        [enc setBytes:&np length:sizeof(np) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(eff_tok, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake((use_640 || use_640_f16) ? 640u : 128u, 1, 1)];
+                        fe.set_pso(out_f16 ? pso_post_norm_add_rmsnorm_f16
+                                   : (use_640_f16 ? pso_post_norm_add_rmsnorm_d2560_640t_f16
+                                   : (use_640 ? pso_post_norm_add_rmsnorm_d2560_640t : pso_post_norm_add_rmsnorm)));
+                        fe.set_buf(proj_buf, 0, 0);
+                        fe.set_buf(lw.post_ffw_norm.buf, lw.post_ffw_norm.offset, 1);
+                        fe.set_buf(x_buf, x_off, 2);
+                        fe.set_buf(next_norm.buf, next_norm.offset, 3);
+                        fe.set_buf((out_f16 || use_640_f16) ? x_f16_buf : norm_buf, 0, 4);
+                        fe.set_params(&np, sizeof(np), 5);
+                        fe.dispatch(MTLSizeMake(eff_tok, 1, 1),
+                                    MTLSizeMake((use_640 || use_640_f16) ? 640u : 128u, 1, 1));
                     } else {
-                        [enc setComputePipelineState:pso_post_norm_add];
-                        [enc setBuffer:proj_buf offset:0 atIndex:0];
-                        [enc setBuffer:lw.post_ffw_norm.buf offset:lw.post_ffw_norm.offset atIndex:1];
-                        [enc setBuffer:x_buf offset:x_off atIndex:2];
-                        [enc setBytes:&np length:sizeof(np) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(eff_tok, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        fe.set_pso(pso_post_norm_add);
+                        fe.set_buf(proj_buf, 0, 0);
+                        fe.set_buf(lw.post_ffw_norm.buf, lw.post_ffw_norm.offset, 1);
+                        fe.set_buf(x_buf, x_off, 2);
+                        fe.set_params(&np, sizeof(np), 3);
+                        fe.dispatch(MTLSizeMake(eff_tok, 1, 1), MTLSizeMake(128, 1, 1));
                     }
                 }
                 end_stage("17_post_ffn_fused_norm");
             }
 
-            // 3. Tied LM Head (+ Fused 262k Argmax on greedy decode — ZERO 1.05 MiB DRAM traffic!)
+            // 3. Tied LM Head (+ Fused 262k Atomic Argmax on greedy decode — ZERO 1.05 MiB DRAM traffic!)
             if (compute_logits) {
                 if (use_fused_lm_argmax) {
                     const uint32_t V = static_cast<uint32_t>(cfg.vocab_size);
@@ -1558,67 +1732,96 @@ struct Gemma3Model::Impl {
                     if (lm_mode == 1) {
                         const uint32_t n_tiles = (V + 3) / 4;
                         const uint32_t eff_sk = std::min(sk_lm > 0 ? sk_lm : 5u, std::min(8u, n_k2));
-                        [enc setComputePipelineState:(is_q6 ? pso_lm_argmax_q6_k_sk5_atomic : pso_lm_argmax_q8_0_sk5_atomic)];
-                        [enc setBuffer:output_weight.buf offset:output_weight.offset atIndex:0];
-                        [enc setBuffer:norm_buf offset:0 atIndex:1];
-                        [enc setBuffer:argmax_atomic_buf offset:0 atIndex:2];
-                        [enc setBytes:&lp length:sizeof(lp) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(32 * eff_sk, 1, 1)];
+                        fe.set_pso(is_q6 ? pso_lm_argmax_q6_k_sk5_atomic : pso_lm_argmax_q8_0_sk5_atomic);
+                        fe.set_buf(output_weight.buf, output_weight.offset, 0);
+                        fe.set_buf(norm_buf, 0, 1);
+                        fe.set_buf(argmax_atomic_buf, 0, 2);
+                        fe.set_params(&lp, sizeof(lp), 3);
+                        fe.dispatch(MTLSizeMake(n_tiles, 1, 1), MTLSizeMake(32 * eff_sk, 1, 1));
                         argmax_used_atomic = true;
                     } else if (lm_mode == 2 && n_k2 == 5) {
                         const uint32_t n_tg = std::clamp(lm_tgs, 256u, kMaxArgmaxGroups);
-                        [enc setComputePipelineState:(is_q6 ? pso_lm_argmax_q6_k_sk5_4t : pso_lm_argmax_q8_0_sk5_4t)];
-                        [enc setBuffer:output_weight.buf offset:output_weight.offset atIndex:0];
-                        [enc setBuffer:norm_buf offset:0 atIndex:1];
-                        [enc setBuffer:argmax_buf offset:0 atIndex:2];
-                        [enc setBytes:&lp length:sizeof(lp) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(160, 1, 1)];
+                        fe.set_pso(is_q6 ? pso_lm_argmax_q6_k_sk5_4t : pso_lm_argmax_q8_0_sk5_4t);
+                        fe.set_buf(output_weight.buf, output_weight.offset, 0);
+                        fe.set_buf(norm_buf, 0, 1);
+                        fe.set_buf(argmax_buf, 0, 2);
+                        fe.set_params(&lp, sizeof(lp), 3);
+                        fe.dispatch(MTLSizeMake(n_tg, 1, 1), MTLSizeMake(160, 1, 1));
                         active_argmax_groups = n_tg;
                     } else {
                         const uint32_t n_tg = std::clamp(lm_tgs, 256u, kMaxArgmaxGroups);
-                        [enc setComputePipelineState:(is_q6 ? pso_lm_argmax_q6_k_1r_4sg : pso_lm_argmax_q8_0_1r_4sg)];
-                        [enc setBuffer:output_weight.buf offset:output_weight.offset atIndex:0];
-                        [enc setBuffer:norm_buf offset:0 atIndex:1];
-                        [enc setBuffer:argmax_buf offset:0 atIndex:2];
-                        [enc setBytes:&lp length:sizeof(lp) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        fe.set_pso(is_q6 ? pso_lm_argmax_q6_k_1r_4sg : pso_lm_argmax_q8_0_1r_4sg);
+                        fe.set_buf(output_weight.buf, output_weight.offset, 0);
+                        fe.set_buf(norm_buf, 0, 1);
+                        fe.set_buf(argmax_buf, 0, 2);
+                        fe.set_params(&lp, sizeof(lp), 3);
+                        fe.dispatch(MTLSizeMake(n_tg, 1, 1), MTLSizeMake(128, 1, 1));
                         active_argmax_groups = n_tg;
                     }
                     end_stage("19_lm_head_argmax");
                     argmax_valid = true;
                 } else {
                     begin_stage();
-                    encode_matmul(enc, output_weight, norm_buf, 0, logits_buf, 0, 1, sk_lm, nsg_lm);
+                    encode_matmul(fe, output_weight, norm_buf, 0, logits_buf, 0, 1, sk_lm, nsg_lm);
                     end_stage("19_lm_head");
 
                     begin_stage();
                     {
                         uint32_t V = static_cast<uint32_t>(cfg.vocab_size);
-                        [enc setComputePipelineState:pso_argmax_stage1];
-                        [enc setBuffer:logits_buf offset:0 atIndex:0];
-                        [enc setBuffer:argmax_buf offset:0 atIndex:1];
-                        [enc setBytes:&V length:sizeof(V) atIndex:2];
-                        [enc dispatchThreadgroups:MTLSizeMake(kArgmaxGroups, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        fe.set_pso(pso_argmax_stage1);
+                        fe.set_buf(logits_buf, 0, 0);
+                        fe.set_buf(argmax_buf, 0, 1);
+                        fe.set_params(&V, sizeof(V), 2);
+                        fe.dispatch(MTLSizeMake(kArgmaxGroups, 1, 1), MTLSizeMake(256, 1, 1));
+
+                        fe.set_pso(pso_argmax_stage2);
+                        fe.set_buf(argmax_buf, 0, 0);
+                        fe.set_buf(argmax_token_buf, 0, 1);
+                        fe.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
                     }
-                    end_stage("20_argmax_gpu");
+                    end_stage("20_argmax_2stage");
                     active_argmax_groups = kArgmaxGroups;
                     argmax_valid = true;
                 }
             }
 
             if (!prof && cb) {
-                [enc endEncoding];
+                total_dispatches = fe.dispatch_count;
+                [fe.enc endEncoding];
                 [cb commit];
-                [cb waitUntilCompleted];
-                if (cb.error) {
-                    std::fprintf(stderr, "[Metal Error] CommandBuffer failed: %s\n",
-                                 cb.error.localizedDescription.UTF8String);
-                    return false;
+                auto t_enc_end = std::chrono::steady_clock::now();
+                if (n_tok == 1) {
+                    decode_encode_ns_sum += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_enc_end - t_enc_start).count());
+                    ++decode_encode_calls;
+                    if (stats_enabled && (decode_encode_calls == 1 || (decode_encode_calls % 64) == 0)) {
+                        double avg_us = (static_cast<double>(decode_encode_ns_sum) / decode_encode_calls) / 1000.0;
+                        std::fprintf(stderr,
+                                     "[Stats] decode_calls=%llu, pos=%u, dispatches=%u, avg_cpu_encode=%.1f us "
+                                     "(private=%u, rset=%u, fcv=%u, fa=%u, dec_attn=%u, lm=%u)\n",
+                                     static_cast<unsigned long long>(decode_encode_calls),
+                                     start_pos, total_dispatches, avg_us,
+                                     use_private_mem, use_residency_set, use_fcv,
+                                     fa_prefill, decode_attn_mode, lm_mode);
+                        std::fflush(stderr);
+                    }
                 }
+                if (do_async) {
+                    pending_cb = cb;
+                } else {
+                    [cb waitUntilCompleted];
+                    if (cb.error) {
+                        std::fprintf(stderr, "[Metal Error] CommandBuffer failed: %s\n",
+                                     cb.error.localizedDescription.UTF8String);
+                        return false;
+                    }
+                }
+            }
+
+            if (n_tok == 1) {
+                last_decode_dispatches = total_dispatches;
+            } else {
+                last_prefill_dispatches = total_dispatches;
             }
             return true;
         }
@@ -1626,13 +1829,38 @@ struct Gemma3Model::Impl {
 };
 
 Gemma3Model::Gemma3Model() : impl_(std::make_unique<Impl>()) {}
-Gemma3Model::~Gemma3Model() = default;
+Gemma3Model::~Gemma3Model() {
+    if (impl_) {
+        impl_->wait_pending_cb();
+        if (impl_->residency_set && impl_->runtime && impl_->runtime->impl()) {
+            if (@available(macOS 15.0, *)) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)impl_->residency_set;
+                [impl_->runtime->impl()->queue removeResidencySet:rset];
+                [rset endResidency];
+            }
+            impl_->residency_set = nil;
+        }
+        if (impl_->stats_enabled && impl_->decode_encode_calls > 0) {
+            double avg_us = (static_cast<double>(impl_->decode_encode_ns_sum) / impl_->decode_encode_calls) / 1000.0;
+            std::fprintf(stderr,
+                         "[Stats] decode_calls=%llu, last_decode_dispatches=%u, last_prefill_dispatches=%u, "
+                         "avg_cpu_encode=%.1f us (private=%u, rset=%u, fcv=%u, fa=%u, dec_attn=%u, lm=%u)\n",
+                         static_cast<unsigned long long>(impl_->decode_encode_calls),
+                         impl_->last_decode_dispatches,
+                         impl_->last_prefill_dispatches,
+                         avg_us,
+                         impl_->use_private_mem, impl_->use_residency_set, impl_->use_fcv,
+                         impl_->fa_prefill, impl_->decode_attn_mode, impl_->lm_mode);
+        }
+    }
+}
 
 bool Gemma3Model::load(const GGUFFile& gguf,
                        MetalRuntime& runtime,
                        int max_ctx,
                        std::string* err_out,
                        KVQuantType kv_quant) {
+    auto t_load_start = std::chrono::steady_clock::now();
     max_ctx_ = max_ctx;
     impl_->runtime = &runtime;
     impl_->kv_quant = kv_quant;
@@ -1654,7 +1882,19 @@ bool Gemma3Model::load(const GGUFFile& gguf,
     read_env_u32("GEMMA_NSG_GU",  impl_->nsg_gu,  1, 8);
     read_env_u32("GEMMA_NSG_LM",  impl_->nsg_lm,  1, 8);
     read_env_u32("GEMMA_MMA_MODE", impl_->mma_mode, 0, 11);
-    read_env_u32("GEMMA_FA_PREFILL", impl_->fa_prefill, 0, 2);
+    read_env_u32("GEMMA_FA_PREFILL", impl_->fa_prefill, 0, 5);
+    read_env_u32("GEMMA_DECODE_ATTN", impl_->decode_attn_mode, 0, 2);
+    read_env_u32("GEMMA_DECODE_SINGLE_THRESH", impl_->decode_single_thresh, 0, 512);
+    read_env_u32("GEMMA_DECODE_SINGLE_NSG", impl_->decode_single_nsg, 1, 8);
+    read_env_u32("GEMMA_DECODE_SPLIT_DIV", impl_->decode_split_div, 4, 256);
+    read_env_u32("GEMMA_DECODE_NSG", impl_->decode_nsg, 2, 4);
+    read_env_u32("GEMMA_ENC_MODE", impl_->enc_mode, 0, 1);
+    read_env_u32("GEMMA_PARAM_MODE", impl_->param_mode, 0, 1);
+    read_env_u32("GEMMA_UNRETAINED_CB", impl_->use_unretained_cb, 0, 1);
+    read_env_u32("GEMMA_PRIVATE_MEM", impl_->use_private_mem, 0, 1);
+    read_env_u32("GEMMA_RESIDENCY_SET", impl_->use_residency_set, 0, 1);
+    read_env_u32("GEMMA_FCV", impl_->use_fcv, 0, 1);
+    read_env_u32("GEMMA_STATS", impl_->stats_enabled, 0, 1);
     read_env_u32("GEMMA_CHUNK",    impl_->prefill_chunk, 64, static_cast<uint32_t>(kMaxPrefillChunk));
     read_env_u32("GEMMA_QK_FUSED", impl_->qk_fused_prefill, 0, 1);
     read_env_u32("GEMMA_LM_MODE",  impl_->lm_mode,   0, 3);
@@ -1685,19 +1925,78 @@ bool Gemma3Model::load(const GGUFFile& gguf,
     cfg_.norm_add_one = false;
 
     if (cfg_.head_dim != 256 || cfg_.n_heads != 2 * cfg_.n_kv_heads) {
-        if (err_out) *err_out = "Unsupported head_dim or GQA ratio for iter1_repack_gemv kernels";
+        if (err_out) *err_out = "Unsupported head_dim or GQA ratio for iter5_merged_fcv kernels";
         return false;
+    }
+
+    // Determine vocab_size and output quant type early so FCV + sk_down are finalized before PSO creation!
+    const auto* embd_info_early = gguf.get_tensor("token_embd.weight");
+    const auto* out_info_early  = gguf.get_tensor("output.weight");
+    if (!embd_info_early) {
+        if (err_out) *err_out = "Missing required GGUF tensor: token_embd.weight";
+        return false;
+    }
+    cfg_.vocab_size = static_cast<int>((embd_info_early->n_dims >= 2) ? embd_info_early->dims[1] : 262144);
+    const GGMLType out_type_early = out_info_early ? out_info_early->type : embd_info_early->type;
+    if (impl_->sk_down == 0) {
+        impl_->sk_down = (out_type_early == GGMLType::Q8_0) ? 10u : 5u;
     }
 
     @autoreleasepool {
         auto* rt = runtime.impl();
 
-        auto load_pso = [&](const char* name, __strong id<MTLComputePipelineState>& out) -> bool {
-            out = rt->get_pso(name, err_out);
+        auto make_fcv = [&](uint32_t fc_k, uint32_t fc_n, uint32_t fc_nk2, uint32_t fc_sk) -> MTLFunctionConstantValues* {
+            if (!impl_->use_fcv) return nil;
+            MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+            uint32_t v_h   = static_cast<uint32_t>(cfg_.hidden_size);
+            uint32_t v_ff  = static_cast<uint32_t>(cfg_.intermediate_size);
+            uint32_t v_hd  = static_cast<uint32_t>(cfg_.head_dim);
+            uint32_t v_nh  = static_cast<uint32_t>(cfg_.n_heads);
+            uint32_t v_nkv = static_cast<uint32_t>(cfg_.n_kv_heads);
+            uint32_t v_v   = static_cast<uint32_t>(cfg_.vocab_size);
+            [fcv setConstantValue:&v_h   type:MTLDataTypeUInt atIndex:0];
+            [fcv setConstantValue:&v_ff  type:MTLDataTypeUInt atIndex:1];
+            [fcv setConstantValue:&v_hd  type:MTLDataTypeUInt atIndex:2];
+            [fcv setConstantValue:&v_nh  type:MTLDataTypeUInt atIndex:3];
+            [fcv setConstantValue:&v_nkv type:MTLDataTypeUInt atIndex:4];
+            [fcv setConstantValue:&v_v   type:MTLDataTypeUInt atIndex:5];
+            [fcv setConstantValue:&fc_k   type:MTLDataTypeUInt atIndex:6];
+            [fcv setConstantValue:&fc_n   type:MTLDataTypeUInt atIndex:7];
+            [fcv setConstantValue:&fc_nk2 type:MTLDataTypeUInt atIndex:8];
+            [fcv setConstantValue:&fc_sk  type:MTLDataTypeUInt atIndex:9];
+            return fcv;
+        };
+
+        const uint32_t H_u = static_cast<uint32_t>(cfg_.hidden_size);
+        const uint32_t FF_u = static_cast<uint32_t>(cfg_.intermediate_size);
+        const uint32_t QDIM_u = static_cast<uint32_t>(cfg_.n_heads * cfg_.head_dim);
+        const uint32_t h_nk2 = (H_u + 511u) / 512u;
+        const uint32_t o_nk2 = (QDIM_u + 511u) / 512u;
+        const uint32_t ff_nk2 = (FF_u + 511u) / 512u;
+        const uint32_t eff_sk_qkv  = std::min(impl_->sk_qkv, std::min(8u, h_nk2));
+        const uint32_t eff_sk_gu   = std::min(impl_->sk_gu, std::min(8u, h_nk2));
+        const uint32_t eff_sk_o    = std::min(impl_->sk_o, std::min(20u, o_nk2));
+        const uint32_t eff_sk_down = std::min(impl_->sk_down, std::min(20u, ff_nk2));
+        const uint32_t eff_sk_lm   = std::min(impl_->sk_lm > 0 ? impl_->sk_lm : 5u, std::min(8u, h_nk2));
+
+        MTLFunctionConstantValues* fcv_generic = make_fcv(0, 0, 0, 0);
+        MTLFunctionConstantValues* fcv_qkv     = make_fcv(H_u, QDIM_u, h_nk2, eff_sk_qkv);
+        MTLFunctionConstantValues* fcv_gu      = make_fcv(H_u, FF_u, h_nk2, eff_sk_gu);
+        MTLFunctionConstantValues* fcv_o       = make_fcv(QDIM_u, H_u, o_nk2, eff_sk_o);
+        MTLFunctionConstantValues* fcv_down    = make_fcv(FF_u, H_u, ff_nk2, eff_sk_down);
+        MTLFunctionConstantValues* fcv_lm      = make_fcv(H_u, static_cast<uint32_t>(cfg_.vocab_size), h_nk2, eff_sk_lm);
+
+        auto load_pso = [&](const char* name, __strong id<MTLComputePipelineState>& out,
+                            MTLFunctionConstantValues* fcv = nil, const char* suffix = "") -> bool {
+            out = rt->get_pso(name, err_out, fcv, suffix);
             return out != nil;
         };
         if (!load_pso("embed_repacked_q6_k", impl_->pso_embed_q6_k) ||
             !load_pso("embed_repacked_q8_0", impl_->pso_embed_q8_0) ||
+            !load_pso("embed_rmsnorm_q6_k_f32", impl_->pso_embed_rmsnorm_q6_k_f32) ||
+            !load_pso("embed_rmsnorm_q6_k_f16", impl_->pso_embed_rmsnorm_q6_k_f16) ||
+            !load_pso("embed_rmsnorm_q8_0_f32", impl_->pso_embed_rmsnorm_q8_0_f32) ||
+            !load_pso("embed_rmsnorm_q8_0_f16", impl_->pso_embed_rmsnorm_q8_0_f16) ||
             !load_pso("embed_rmsnorm_q6_k_d2560", impl_->pso_embed_rmsnorm_q6_k_d2560) ||
             !load_pso("embed_rmsnorm_q8_0_d2560", impl_->pso_embed_rmsnorm_q8_0_d2560) ||
             !load_pso("rmsnorm_f32", impl_->pso_rmsnorm) ||
@@ -1718,6 +2017,11 @@ bool Gemma3Model::load(const GGUFFile& gguf,
             !load_pso("attention_decode_splitk_s1_f16", impl_->pso_attn_splitk_s1_f16) ||
             !load_pso("attention_decode_splitk_s1_q8", impl_->pso_attn_splitk_s1_q8) ||
             !load_pso("attention_decode_splitk_s2", impl_->pso_attn_splitk_s2) ||
+            !load_pso("attention_decode_single_8tg_f16", impl_->pso_attn_single_8tg_f16) ||
+            !load_pso("attention_decode_single_8tg_q8", impl_->pso_attn_single_8tg_q8) ||
+            !load_pso("attention_decode_splitk_s1_nsg_f16", impl_->pso_attn_splitk_s1_nsg_f16) ||
+            !load_pso("attention_decode_splitk_s1_nsg_q8", impl_->pso_attn_splitk_s1_nsg_q8) ||
+            !load_pso("attention_decode_splitk_s2_fast", impl_->pso_attn_splitk_s2_fast) ||
             !load_pso("attention_prefill_gqa2_f16", impl_->pso_attn_prefill_gqa2_f16) ||
             !load_pso("attention_prefill_gqa2_q8", impl_->pso_attn_prefill_gqa2_q8) ||
             !load_pso("attention_prefill_fa_f32", impl_->pso_attn_prefill_fa) ||
@@ -1725,21 +2029,32 @@ bool Gemma3Model::load(const GGUFFile& gguf,
             !load_pso("attention_prefill_fa2_d64_f16kv_of32", impl_->pso_attn_prefill_fa2_d64_f16kv_of32) ||
             !load_pso("attention_prefill_fa2_d64_q8kv_of16", impl_->pso_attn_prefill_fa2_d64_q8kv_of16) ||
             !load_pso("attention_prefill_fa2_d64_q8kv_of32", impl_->pso_attn_prefill_fa2_d64_q8kv_of32) ||
+            !load_pso("attention_prefill_fa2_sq_d64_f16kv_of16", impl_->pso_attn_prefill_fa2_sq_d64_f16kv_of16) ||
+            !load_pso("attention_prefill_fa2_sq_d64_f16kv_of32", impl_->pso_attn_prefill_fa2_sq_d64_f16kv_of32) ||
+            !load_pso("attention_prefill_fa2_sq_d64_q8kv_of16", impl_->pso_attn_prefill_fa2_sq_d64_q8kv_of16) ||
+            !load_pso("attention_prefill_fa2_sq_d64_q8kv_of32", impl_->pso_attn_prefill_fa2_sq_d64_q8kv_of32) ||
             !load_pso("cast_f32_to_f16", impl_->pso_cast_f32_to_f16) ||
             !load_pso("argmax_stage1_f32", impl_->pso_argmax_stage1) ||
+            !load_pso("argmax_stage2_f32", impl_->pso_argmax_stage2) ||
             !load_pso("matvec_tile_q4_k", impl_->pso_matvec_q4_k) ||
             !load_pso("matvec_tile_q6_k", impl_->pso_matvec_q6_k) ||
             !load_pso("matvec_tile_q8_0", impl_->pso_matvec_q8_0) ||
-            !load_pso("matvec_tile_q4_k_sk", impl_->pso_matvec_q4_k_sk) ||
-            !load_pso("matvec_tile_q6_k_sk", impl_->pso_matvec_q6_k_sk) ||
-            !load_pso("matvec_tile_q8_0_sk", impl_->pso_matvec_q8_0_sk) ||
-            !load_pso("matvec_qkv_sk_q4k_q4k_q4k", impl_->pso_qkv_sk_q4k_q4k_q4k) ||
-            !load_pso("matvec_qkv_sk_q4k_q4k_q6k", impl_->pso_qkv_sk_q4k_q4k_q6k) ||
-            !load_pso("matvec_qkv_sk_q8_0_q8_0_q8_0", impl_->pso_qkv_sk_q8_0_q8_0_q8_0) ||
+            !load_pso("matvec_tile_q4_k_sk", impl_->pso_matvec_q4_k_sk, fcv_generic, "gen") ||
+            !load_pso("matvec_tile_q6_k_sk", impl_->pso_matvec_q6_k_sk, fcv_generic, "gen") ||
+            !load_pso("matvec_tile_q8_0_sk", impl_->pso_matvec_q8_0_sk, fcv_generic, "gen") ||
+            !load_pso("matvec_tile_q4_k_sk", impl_->pso_matvec_o_q4_k_sk, fcv_o, "o") ||
+            !load_pso("matvec_tile_q6_k_sk", impl_->pso_matvec_o_q6_k_sk, fcv_o, "o") ||
+            !load_pso("matvec_tile_q8_0_sk", impl_->pso_matvec_o_q8_0_sk, fcv_o, "o") ||
+            !load_pso("matvec_tile_q4_k_sk", impl_->pso_matvec_down_q4_k_sk, fcv_down, "down") ||
+            !load_pso("matvec_tile_q6_k_sk", impl_->pso_matvec_down_q6_k_sk, fcv_down, "down") ||
+            !load_pso("matvec_tile_q8_0_sk", impl_->pso_matvec_down_q8_0_sk, fcv_down, "down") ||
+            !load_pso("matvec_qkv_sk_q4k_q4k_q4k", impl_->pso_qkv_sk_q4k_q4k_q4k, fcv_qkv, "qkv") ||
+            !load_pso("matvec_qkv_sk_q4k_q4k_q6k", impl_->pso_qkv_sk_q4k_q4k_q6k, fcv_qkv, "qkv") ||
+            !load_pso("matvec_qkv_sk_q8_0_q8_0_q8_0", impl_->pso_qkv_sk_q8_0_q8_0_q8_0, fcv_qkv, "qkv") ||
             !load_pso("matvec_interleaved_gate_up_geglu_q4_k", impl_->pso_gu_geglu_q4_k) ||
             !load_pso("matvec_interleaved_gate_up_geglu_q8_0", impl_->pso_gu_geglu_q8_0) ||
-            !load_pso("matvec_interleaved_gate_up_geglu_q4_k_sk", impl_->pso_gu_geglu_q4_k_sk) ||
-            !load_pso("matvec_interleaved_gate_up_geglu_q8_0_sk", impl_->pso_gu_geglu_q8_0_sk) ||
+            !load_pso("matvec_interleaved_gate_up_geglu_q4_k_sk", impl_->pso_gu_geglu_q4_k_sk, fcv_gu, "gu") ||
+            !load_pso("matvec_interleaved_gate_up_geglu_q8_0_sk", impl_->pso_gu_geglu_q8_0_sk, fcv_gu, "gu") ||
             !load_pso("matvec_tile_q4_k_1r_4sg", impl_->pso_matvec_q4_k_1r_4sg) ||
             !load_pso("matvec_tile_q6_k_1r_4sg", impl_->pso_matvec_q6_k_1r_4sg) ||
             !load_pso("matvec_tile_q8_0_1r_4sg", impl_->pso_matvec_q8_0_1r_4sg) ||
@@ -1751,8 +2066,8 @@ bool Gemma3Model::load(const GGUFFile& gguf,
             !load_pso("matvec_qkv_1r_4sg_q8_0_q8_0_q8_0", impl_->pso_qkv_1r_4sg_q8_0_q8_0_q8_0) ||
             !load_pso("matvec_gu_geglu_2sg_q4_k", impl_->pso_gu_geglu_2sg_q4_k) ||
             !load_pso("matvec_gu_geglu_2sg_q8_0", impl_->pso_gu_geglu_2sg_q8_0) ||
-            !load_pso("lmhead_argmax_q6_k_sk5_atomic", impl_->pso_lm_argmax_q6_k_sk5_atomic) ||
-            !load_pso("lmhead_argmax_q8_0_sk5_atomic", impl_->pso_lm_argmax_q8_0_sk5_atomic) ||
+            !load_pso("lmhead_argmax_q6_k_sk5_atomic", impl_->pso_lm_argmax_q6_k_sk5_atomic, fcv_lm, "lm") ||
+            !load_pso("lmhead_argmax_q8_0_sk5_atomic", impl_->pso_lm_argmax_q8_0_sk5_atomic, fcv_lm, "lm") ||
             !load_pso("lmhead_argmax_q6_k_sk5_4t", impl_->pso_lm_argmax_q6_k_sk5_4t) ||
             !load_pso("lmhead_argmax_q8_0_sk5_4t", impl_->pso_lm_argmax_q8_0_sk5_4t) ||
             !load_pso("lmhead_argmax_q6_k_1r_4sg", impl_->pso_lm_argmax_q6_k_1r_4sg) ||
@@ -1830,10 +2145,11 @@ bool Gemma3Model::load(const GGUFFile& gguf,
 
         // Precompute RoPE inv_freq * freq_scale tables in FP64 -> FP32 (zero pow() on GPU!)
         const int half_dim = cfg_.head_dim / 2;
-        impl_->rope_inv_freq_local_buf  = rt->create_shared_buffer(static_cast<size_t>(half_dim) * sizeof(float));
-        impl_->rope_inv_freq_global_buf = rt->create_shared_buffer(static_cast<size_t>(half_dim) * sizeof(float));
-        float* inv_loc = static_cast<float*>(impl_->rope_inv_freq_local_buf.contents);
-        float* inv_glb = static_cast<float*>(impl_->rope_inv_freq_global_buf.contents);
+        const size_t rope_bytes = static_cast<size_t>(half_dim) * sizeof(float);
+        id<MTLBuffer> rope_local_stage  = rt->create_shared_buffer(rope_bytes);
+        id<MTLBuffer> rope_global_stage = rt->create_shared_buffer(rope_bytes);
+        float* inv_loc = static_cast<float*>(rope_local_stage.contents);
+        float* inv_glb = static_cast<float*>(rope_global_stage.contents);
         for (int i = 0; i < half_dim; ++i) {
             double exp_arg = -static_cast<double>(2 * i) / static_cast<double>(cfg_.head_dim);
             inv_loc[i] = static_cast<float>(std::pow(static_cast<double>(cfg_.rope_freq_base_local), exp_arg));
@@ -1924,17 +2240,17 @@ bool Gemma3Model::load(const GGUFFile& gguf,
             }
         }
 
-        // 1. Copy all F32 norm tensors into a single compact shared MTLBuffer
+        // 1. Copy all F32 norm tensors into a single compact staging MTLBuffer
         size_t norm_total = 0;
         for (auto& np : norm_plans) {
             np.arena_off = align_up(norm_total, 256);
             norm_total = np.arena_off + np.repacked_bytes;
         }
-        impl_->norm_weights_buf = rt->create_shared_buffer(norm_total);
-        uint8_t* norm_base = static_cast<uint8_t*>(impl_->norm_weights_buf.contents);
+        id<MTLBuffer> norm_stage = rt->create_shared_buffer(norm_total);
+        uint8_t* norm_base = static_cast<uint8_t*>(norm_stage.contents);
         for (auto& np : norm_plans) {
             std::memcpy(norm_base + np.arena_off, gguf.tensor_data(*np.info), np.info->n_bytes);
-            np.ref->buf = impl_->norm_weights_buf;
+            np.ref->buf = norm_stage;
             np.ref->offset = np.arena_off;
         }
 
@@ -1960,15 +2276,15 @@ bool Gemma3Model::load(const GGUFFile& gguf,
 
         auto t_repack_start = std::chrono::steady_clock::now();
 
-        impl_->weight_arenas.resize(arena_sizes.size());
+        std::vector<id<MTLBuffer>> weight_stages(arena_sizes.size(), nil);
         std::vector<uint8_t*> arena_ptrs(arena_sizes.size(), nullptr);
         for (size_t i = 0; i < arena_sizes.size(); ++i) {
-            impl_->weight_arenas[i] = rt->create_shared_buffer(arena_sizes[i]);
-            if (!impl_->weight_arenas[i]) {
+            weight_stages[i] = rt->create_shared_buffer(arena_sizes[i]);
+            if (!weight_stages[i]) {
                 if (err_out) *err_out = "Failed to allocate repacked weight arena buffer";
                 return false;
             }
-            arena_ptrs[i] = static_cast<uint8_t*>(impl_->weight_arenas[i].contents);
+            arena_ptrs[i] = static_cast<uint8_t*>(weight_stages[i].contents);
         }
 
         std::vector<RepackJob> jobs;
@@ -1976,7 +2292,7 @@ bool Gemma3Model::load(const GGUFFile& gguf,
         constexpr uint64_t kTilesPerJob = 512;
 
         for (auto& qp : quant_plans) {
-            qp.ref->buf = impl_->weight_arenas[qp.arena_idx];
+            qp.ref->buf = weight_stages[qp.arena_idx];
             qp.ref->offset = qp.arena_off;
             uint8_t* dst = arena_ptrs[qp.arena_idx] + qp.arena_off;
             const uint64_t n_tiles = qp.info2 ? ((qp.ref->ne1 + 1) / 2) : ((qp.ref->ne1 + 3) / 4);
@@ -2037,13 +2353,6 @@ bool Gemma3Model::load(const GGUFFile& gguf,
             th.join();
         }
 
-        if (!has_output_weight) {
-            impl_->output_weight = impl_->token_embd;
-        }
-        if (impl_->sk_down == 0) {
-            impl_->sk_down = (impl_->output_weight.type == GGMLType::Q8_0) ? 10u : 5u;
-        }
-
         // Release raw mmap'd GGUF pages from RSS so memory delta is strictly the repacked delta!
         if (gguf.mutable_data() && gguf.mapped_size() > 0) {
             madvise(gguf.mutable_data(), gguf.mapped_size(), MADV_DONTNEED);
@@ -2051,6 +2360,62 @@ bool Gemma3Model::load(const GGUFFile& gguf,
 
         auto t_repack_end = std::chrono::steady_clock::now();
         double repack_ms = std::chrono::duration<double, std::milli>(t_repack_end - t_repack_start).count();
+
+        // 3. Blit repacked weights + norms + RoPE tables into MTLStorageModePrivate via one-shot GPU blit!
+        double blit_ms = 0.0;
+        impl_->weight_arenas.resize(arena_sizes.size());
+        if (impl_->use_private_mem) {
+            auto t_blit_start = std::chrono::steady_clock::now();
+            impl_->norm_weights_buf = rt->create_private_buffer(norm_total);
+            impl_->rope_inv_freq_local_buf = rt->create_private_buffer(rope_bytes);
+            impl_->rope_inv_freq_global_buf = rt->create_private_buffer(rope_bytes);
+            for (size_t i = 0; i < arena_sizes.size(); ++i) {
+                impl_->weight_arenas[i] = rt->create_private_buffer(arena_sizes[i]);
+                if (!impl_->weight_arenas[i]) {
+                    if (err_out) *err_out = "Failed to allocate private weight arena buffer";
+                    return false;
+                }
+            }
+            id<MTLCommandBuffer> bcb = [rt->queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+            [blit copyFromBuffer:norm_stage sourceOffset:0 toBuffer:impl_->norm_weights_buf destinationOffset:0 size:norm_total];
+            [blit copyFromBuffer:rope_local_stage sourceOffset:0 toBuffer:impl_->rope_inv_freq_local_buf destinationOffset:0 size:rope_bytes];
+            [blit copyFromBuffer:rope_global_stage sourceOffset:0 toBuffer:impl_->rope_inv_freq_global_buf destinationOffset:0 size:rope_bytes];
+            for (size_t i = 0; i < arena_sizes.size(); ++i) {
+                [blit copyFromBuffer:weight_stages[i] sourceOffset:0 toBuffer:impl_->weight_arenas[i] destinationOffset:0 size:arena_sizes[i]];
+            }
+            [blit endEncoding];
+            [bcb commit];
+            [bcb waitUntilCompleted];
+            if (bcb.error) {
+                if (err_out) *err_out = std::string("Private weight blit failed: ") + bcb.error.localizedDescription.UTF8String;
+                return false;
+            }
+            for (auto& np : norm_plans) {
+                np.ref->buf = impl_->norm_weights_buf;
+            }
+            for (auto& qp : quant_plans) {
+                qp.ref->buf = impl_->weight_arenas[qp.arena_idx];
+            }
+            auto t_blit_end = std::chrono::steady_clock::now();
+            blit_ms = std::chrono::duration<double, std::milli>(t_blit_end - t_blit_start).count();
+        } else {
+            impl_->norm_weights_buf = norm_stage;
+            impl_->rope_inv_freq_local_buf = rope_local_stage;
+            impl_->rope_inv_freq_global_buf = rope_global_stage;
+            for (size_t i = 0; i < arena_sizes.size(); ++i) {
+                impl_->weight_arenas[i] = weight_stages[i];
+            }
+        }
+        weight_stages.clear();
+        norm_stage = nil;
+        rope_local_stage = nil;
+        rope_global_stage = nil;
+
+        if (!has_output_weight) {
+            impl_->output_weight = impl_->token_embd;
+        }
+
         double raw_gib = raw_quant_bytes / (1024.0 * 1024.0 * 1024.0);
         double rep_gib = total_repacked_bytes / (1024.0 * 1024.0 * 1024.0);
         double delta_mib = (static_cast<double>(total_repacked_bytes) - static_cast<double>(raw_quant_bytes)) / (1024.0 * 1024.0);
@@ -2058,36 +2423,42 @@ bool Gemma3Model::load(const GGUFFile& gguf,
 
         std::fprintf(stderr,
                      "[Model] Repacked %zu quantized tensors (34 interleaved Gate+Up) across %u threads in %.1f ms "
-                     "(%.3f GiB -> %.3f GiB, delta %+.1f MiB / %+.2f%%, sk=%u/%u/%u/%u/%u)\n",
+                     "(%.3f GiB -> %.3f GiB, delta %+.1f MiB / %+.2f%%, sk=%u/%u/%u/%u/%u, private=%u blit=%.1f ms, fcv=%u)\n",
                      quant_plans.size() + 34, n_threads, repack_ms,
                      raw_gib, rep_gib, delta_mib, delta_pct,
-                     impl_->sk_qkv, impl_->sk_o, impl_->sk_down, impl_->sk_gu, impl_->sk_lm);
+                     impl_->sk_qkv, impl_->sk_o, impl_->sk_down, impl_->sk_gu, impl_->sk_lm,
+                     impl_->use_private_mem, blit_ms, impl_->use_fcv);
 
-        // Allocate scratch buffers
+        // Allocate scratch buffers (GPU-only buffers in MTLStorageModePrivate when enabled!)
+        auto alloc_gpu_buf = [&](size_t bytes) -> id<MTLBuffer> {
+            return impl_->use_private_mem ? rt->create_private_buffer(bytes) : rt->create_shared_buffer(bytes);
+        };
         const size_t H = static_cast<size_t>(cfg_.hidden_size);
         const size_t FF = static_cast<size_t>(cfg_.intermediate_size);
         const size_t QDIM = static_cast<size_t>(cfg_.n_heads) * cfg_.head_dim;
         const size_t KVDIM = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 
         impl_->tokens_buf          = rt->create_shared_buffer(kMaxPrefillChunk * sizeof(int32_t));
-        impl_->x_buf               = rt->create_shared_buffer(kMaxPrefillChunk * H * sizeof(float));
-        impl_->norm_buf            = rt->create_shared_buffer(kMaxPrefillChunk * H * sizeof(float));
-        impl_->x_f16_buf           = rt->create_shared_buffer(kMaxPrefillChunk * H * sizeof(uint16_t));
-        impl_->q_buf               = rt->create_shared_buffer(kMaxPrefillChunk * QDIM * sizeof(float));
-        impl_->q_f16_buf           = rt->create_shared_buffer(kMaxPrefillChunk * QDIM * sizeof(uint16_t));
-        impl_->k_buf               = rt->create_shared_buffer(kMaxPrefillChunk * KVDIM * sizeof(float));
-        impl_->v_buf               = rt->create_shared_buffer(kMaxPrefillChunk * KVDIM * sizeof(float));
-        impl_->attn_out_buf        = rt->create_shared_buffer(kMaxPrefillChunk * QDIM * sizeof(float));
-        impl_->attn_partial_ml_buf = rt->create_shared_buffer(static_cast<size_t>(cfg_.n_heads) * kMaxAttnSplits * 2 * sizeof(float));
-        impl_->attn_partial_o_buf  = rt->create_shared_buffer(static_cast<size_t>(cfg_.n_heads) * kMaxAttnSplits * cfg_.head_dim * sizeof(float));
-        impl_->proj_buf            = rt->create_shared_buffer(kMaxPrefillChunk * H * sizeof(float));
-        impl_->gate_buf            = rt->create_shared_buffer(kMaxPrefillChunk * FF * sizeof(float));
+        impl_->x_buf               = alloc_gpu_buf(kMaxPrefillChunk * H * sizeof(float));
+        impl_->norm_buf            = alloc_gpu_buf(kMaxPrefillChunk * H * sizeof(float));
+        impl_->x_f16_buf           = alloc_gpu_buf(kMaxPrefillChunk * H * sizeof(uint16_t));
+        impl_->q_buf               = alloc_gpu_buf(kMaxPrefillChunk * QDIM * sizeof(float));
+        impl_->q_f16_buf           = alloc_gpu_buf(kMaxPrefillChunk * QDIM * sizeof(uint16_t));
+        impl_->k_buf               = alloc_gpu_buf(kMaxPrefillChunk * KVDIM * sizeof(float));
+        impl_->v_buf               = alloc_gpu_buf(kMaxPrefillChunk * KVDIM * sizeof(float));
+        impl_->attn_out_buf        = alloc_gpu_buf(kMaxPrefillChunk * QDIM * sizeof(float));
+        impl_->attn_partial_ml_buf = alloc_gpu_buf(static_cast<size_t>(cfg_.n_heads) * kMaxAttnSplits * 2 * sizeof(float));
+        impl_->attn_partial_o_buf  = alloc_gpu_buf(static_cast<size_t>(cfg_.n_heads) * kMaxAttnSplits * cfg_.head_dim * sizeof(float));
+        impl_->proj_buf            = alloc_gpu_buf(kMaxPrefillChunk * H * sizeof(float));
+        impl_->gate_buf            = alloc_gpu_buf(kMaxPrefillChunk * FF * sizeof(float));
         impl_->logits_buf          = rt->create_shared_buffer(static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
         impl_->argmax_buf          = rt->create_shared_buffer(kMaxArgmaxGroups * sizeof(ArgmaxPair));
         impl_->argmax_atomic_buf   = rt->create_shared_buffer(kArgmaxAtomicBuckets * kArgmaxAtomicStride * sizeof(uint64_t));
+        impl_->argmax_token_buf    = rt->create_shared_buffer(sizeof(uint32_t));
+        impl_->param_buf           = rt->create_shared_buffer(65536);
+        impl_->param_base          = static_cast<uint8_t*>(impl_->param_buf.contents);
 
-        // Allocate Coalesced Head-Major KV caches: [n_kv_heads, kv_stride_slots, head_dim]
-        // FP16: 512 B/row; Q8_0 SoA: 256 B int8 + 16 B (8x half scales) = 272 B/row!
+        // Allocate Coalesced Head-Major KV caches in MTLStorageModePrivate: [n_kv_heads, kv_stride_slots, head_dim]
         const size_t slots_total = static_cast<size_t>(cfg_.n_kv_heads) * impl_->kv_stride_slots;
         const size_t kv_bytes_per_layer = (impl_->kv_quant == KVQuantType::Q8_0)
             ? (slots_total * (static_cast<size_t>(cfg_.head_dim) * sizeof(int8_t) + 8 * sizeof(uint16_t)))
@@ -2095,19 +2466,81 @@ bool Gemma3Model::load(const GGUFFile& gguf,
         impl_->k_cache.resize(cfg_.n_layers);
         impl_->v_cache.resize(cfg_.n_layers);
         for (int il = 0; il < cfg_.n_layers; ++il) {
-            impl_->k_cache[il] = rt->create_shared_buffer(kv_bytes_per_layer);
-            impl_->v_cache[il] = rt->create_shared_buffer(kv_bytes_per_layer);
+            impl_->k_cache[il] = alloc_gpu_buf(kv_bytes_per_layer);
+            impl_->v_cache[il] = alloc_gpu_buf(kv_bytes_per_layer);
         }
-        std::fprintf(stderr, "[Model] Allocated %s Head-Major KV cache: %.2f MiB (%d layers x %d heads x %u padded slots)\n",
+
+        // 4. Attach MTLResidencySet (macOS 15+) to MTLCommandQueue so weights, KV cache & scratch stay resident!
+        size_t resident_count = 0;
+        if (impl_->use_residency_set) {
+            if (@available(macOS 15.0, *)) {
+                MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+                rdesc.label = @"Gemma3ModelResidencySet";
+                rdesc.initialCapacity = impl_->weight_arenas.size() + 2 * cfg_.n_layers + 32;
+                NSError* rerr = nil;
+                id<MTLResidencySet> rset = [rt->device newResidencySetWithDescriptor:rdesc error:&rerr];
+                if (rset) {
+                    auto add_res = [&](id<MTLBuffer> b) {
+                        if (b) {
+                            [rset addAllocation:b];
+                            ++resident_count;
+                        }
+                    };
+                    for (auto& arena : impl_->weight_arenas) add_res(arena);
+                    add_res(impl_->norm_weights_buf);
+                    add_res(impl_->rope_inv_freq_local_buf);
+                    add_res(impl_->rope_inv_freq_global_buf);
+                    for (int il = 0; il < cfg_.n_layers; ++il) {
+                        add_res(impl_->k_cache[il]);
+                        add_res(impl_->v_cache[il]);
+                    }
+                    add_res(impl_->tokens_buf);
+                    add_res(impl_->x_buf);
+                    add_res(impl_->norm_buf);
+                    add_res(impl_->x_f16_buf);
+                    add_res(impl_->q_buf);
+                    add_res(impl_->q_f16_buf);
+                    add_res(impl_->k_buf);
+                    add_res(impl_->v_buf);
+                    add_res(impl_->attn_out_buf);
+                    add_res(impl_->attn_partial_ml_buf);
+                    add_res(impl_->attn_partial_o_buf);
+                    add_res(impl_->proj_buf);
+                    add_res(impl_->gate_buf);
+                    add_res(impl_->logits_buf);
+                    add_res(impl_->argmax_buf);
+                    add_res(impl_->argmax_atomic_buf);
+                    add_res(impl_->argmax_token_buf);
+                    add_res(impl_->param_buf);
+
+                    [rset commit];
+                    [rset requestResidency];
+                    [rt->queue addResidencySet:rset];
+                    impl_->residency_set = rset;
+                } else if (rerr) {
+                    std::fprintf(stderr, "[Metal Warning] Failed to create MTLResidencySet: %s\n",
+                                 rerr.localizedDescription.UTF8String);
+                }
+            }
+        }
+
+        auto t_load_end = std::chrono::steady_clock::now();
+        double total_load_ms = std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
+        std::fprintf(stderr,
+                     "[Model] Allocated %s Head-Major KV cache (%s): %.2f MiB (%d layers x %d heads x %u padded slots) | "
+                     "MTLResidencySet=%zu bufs | total load=%.1f ms\n",
                      impl_->kv_quant == KVQuantType::Q8_0 ? "Q8_0" : "FP16",
+                     impl_->use_private_mem ? "Private" : "Shared",
                      (2.0 * cfg_.n_layers * kv_bytes_per_layer) / (1024.0 * 1024.0),
-                     cfg_.n_layers, cfg_.n_kv_heads, impl_->kv_stride_slots);
+                     cfg_.n_layers, cfg_.n_kv_heads, impl_->kv_stride_slots,
+                     resident_count, total_load_ms);
     }
 
     return true;
 }
 
 void Gemma3Model::reset_kv_cache() {
+    impl_->wait_pending_cb();
     impl_->cached_tokens.clear();
 }
 
@@ -2120,6 +2553,7 @@ const float* Gemma3Model::prefill(const std::vector<int32_t>& tokens,
     if (tokens.empty() || static_cast<int>(tokens.size()) > max_ctx_) {
         return nullptr;
     }
+    if (!impl_->wait_pending_cb()) return nullptr;
 
     size_t common = 0;
     if (cache_prompt && !impl_->cached_tokens.empty()) {
@@ -2147,7 +2581,8 @@ const float* Gemma3Model::prefill(const std::vector<int32_t>& tokens,
                               is_last_chunk,
                               greedy_only,
                               forbid_eog0,
-                              forbid_eog1)) {
+                              forbid_eog1,
+                              false)) {
             impl_->cached_tokens.clear();
             return nullptr;
         }
@@ -2165,7 +2600,7 @@ const float* Gemma3Model::decode_step(int32_t token_id, int pos,
     if (pos < 0 || pos >= max_ctx_) return nullptr;
 
     if (!impl_->run_chunk(cfg_, &token_id, 1, static_cast<uint32_t>(pos), true,
-                          greedy_only, forbid_eog0, forbid_eog1)) {
+                          greedy_only, forbid_eog0, forbid_eog1, false)) {
         impl_->cached_tokens.clear();
         return nullptr;
     }
@@ -2180,6 +2615,30 @@ const float* Gemma3Model::decode_step(int32_t token_id, int pos,
     return static_cast<const float*>(impl_->logits_buf.contents);
 }
 
+bool Gemma3Model::decode_step_submit(int32_t token_id, int pos,
+                                     bool greedy_only,
+                                     int32_t forbid_eog0,
+                                     int32_t forbid_eog1) {
+    if (pos < 0 || pos >= max_ctx_) return false;
+    if (!impl_->run_chunk(cfg_, &token_id, 1, static_cast<uint32_t>(pos), true,
+                          greedy_only, forbid_eog0, forbid_eog1, true)) {
+        impl_->cached_tokens.clear();
+        return false;
+    }
+    impl_->pending_token_id = token_id;
+    impl_->pending_pos = pos;
+    return true;
+}
+
+const float* Gemma3Model::decode_step_wait() {
+    if (!impl_->wait_pending_cb()) return nullptr;
+    return static_cast<const float*>(impl_->logits_buf.contents);
+}
+
+void Gemma3Model::wait_pending() {
+    impl_->wait_pending_cb();
+}
+
 int32_t Gemma3Model::greedy_argmax() const {
     if (!impl_->argmax_valid) return -1;
     if (impl_->argmax_used_atomic && impl_->argmax_atomic_buf) {
@@ -2191,6 +2650,9 @@ int32_t Gemma3Model::greedy_argmax() const {
         }
         if (best_key == 0) return -1;
         return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best_key & 0xFFFFFFFFu));
+    }
+    if (impl_->argmax_token_buf && impl_->lm_mode == 0) {
+        return static_cast<int32_t>(*static_cast<const uint32_t*>(impl_->argmax_token_buf.contents));
     }
     if (!impl_->argmax_buf) return -1;
     const auto* pairs = static_cast<const ArgmaxPair*>(impl_->argmax_buf.contents);
@@ -2204,6 +2666,14 @@ int32_t Gemma3Model::greedy_argmax() const {
         }
     }
     return static_cast<int32_t>(best_i);
+}
+
+uint32_t Gemma3Model::last_decode_dispatches() const {
+    return impl_->last_decode_dispatches;
+}
+
+uint32_t Gemma3Model::last_prefill_dispatches() const {
+    return impl_->last_prefill_dispatches;
 }
 
 } // namespace gemma

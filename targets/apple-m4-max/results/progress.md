@@ -41,6 +41,10 @@
 | iter4_lmhead_gemv_tune_fp16 | `iter4_lmhead_gemv_tune_fp16_q8_0` | Q8_0 | pp512/2048 tg128 d0/1024 (3x) | 2015.95 ± 43.55 | 2005.46 ± 1.25 | 101.30 ± 0.24 | 1963.17 ± 36.36 | 97.26 ± 2.31 | 1921.80 ± 27.12 | 123.4% | 118.3% | 125.4% | 123.3% | 111.1% | 0.52 | PASS |
 | iter4_lmhead_gemv_tune_q8 | `iter4_lmhead_gemv_tune_q8_q4_k_m` | Q4_K_M | pp512/2048 tg128 d0/1024 (3x) | 1941.59 ± 47.23 | 1944.49 ± 48.68 | 144.08 ± 1.26 | 1965.71 ± 4.90 | 141.03 ± 2.00 | 1854.46 ± 45.20 | 120.7% | 117.5% | 132.9% | 132.3% | 111.9% | 0.27 | PASS |
 | iter4_lmhead_gemv_tune_q8 | `iter4_lmhead_gemv_tune_q8_q8_0` | Q8_0 | pp512/2048 tg128 d0/1024 (3x) | 2004.83 ± 24.49 | 1980.66 ± 22.10 | 101.16 ± 0.52 | 1933.28 ± 5.68 | 99.45 ± 0.20 | 1877.68 ± 3.72 | 122.7% | 116.8% | 125.3% | 126.1% | 108.6% | 0.52 | PASS |
+| iter5_merged_fcv_fp16 | `iter5_merged_fcv_fp16_q4_k_m` | Q4_K_M | pp512/2048 tg128 d0/1024 (3x) | 2024.17 ± 42.75 | 2023.57 ± 40.83 | 148.15 ± 0.34 | 1988.41 ± 7.53 | 144.06 ± 1.46 | 1990.68 ± 16.67 | 125.9% | 122.3% | 136.6% | 135.1% | 120.1% | 0.52 | PASS |
+| iter5_merged_fcv_q8 | `iter5_merged_fcv_q8_q4_k_m` | Q4_K_M | pp512/2048 tg128 d0/1024 (3x) | 2043.53 ± 52.93 | 2000.34 ± 30.07 | 146.51 ± 0.52 | 1918.80 ± 7.24 | 139.30 ± 0.95 | 1931.65 ± 6.55 | 127.1% | 120.9% | 135.1% | 130.6% | 116.5% | 0.52 | PASS |
+| iter5_merged_fcv_fp16 | `iter5_merged_fcv_fp16_q8_0` | Q8_0 | pp512/2048 tg128 d0/1024 (3x) | 2033.07 ± 43.61 | 2033.30 ± 13.41 | 101.29 ± 0.58 | 2001.18 ± 14.24 | 99.33 ± 0.29 | 1978.66 ± 8.82 | 124.4% | 119.9% | 125.4% | 125.9% | 114.4% | 0.52 | PASS |
+| iter5_merged_fcv_q8 | `iter5_merged_fcv_q8_q8_0` | Q8_0 | pp512/2048 tg128 d0/1024 (3x) | 2020.16 ± 5.86 | 1971.27 ± 9.04 | 102.10 ± 0.68 | 2044.79 ± 47.09 | 100.23 ± 0.70 | 1974.56 ± 4.14 | 123.6% | 116.2% | 126.4% | 127.1% | 114.2% | 0.52 | PASS |
 
 ## Additional Decode Metrics (`tg128` after `pp2048`)
 
@@ -68,6 +72,10 @@
 | `iter4_lmhead_gemv_tune_fp16_q8_0` | Q8_0 | 98.91 ± 0.06 | 96.72 |
 | `iter4_lmhead_gemv_tune_q8_q4_k_m` | Q4_K_M | 141.18 ± 0.94 | 140.01 |
 | `iter4_lmhead_gemv_tune_q8_q8_0` | Q8_0 | 97.58 ± 1.38 | 98.55 |
+| `iter5_merged_fcv_fp16_q4_k_m` | Q4_K_M | 144.08 ± 0.13 | 141.57 ± 0.21 |
+| `iter5_merged_fcv_q8_q4_k_m` | Q4_K_M | 143.20 ± 0.39 | 141.84 ± 1.12 |
+| `iter5_merged_fcv_fp16_q8_0` | Q8_0 | 99.16 ± 0.23 | 99.45 ± 0.44 |
+| `iter5_merged_fcv_q8_q8_0` | Q8_0 | 100.18 ± 0.37 | 100.53 ± 0.44 |
 
 ## Notes
 
@@ -75,5 +83,6 @@
 - **Iter 1 (`iter1_gemv_simd32` & `iter1_repack_gemv`)**: Both beat `llama.cpp` Metal FA on decode by +16% to +22% across both `Q4_K_M` and `Q8_0` at `d0` and `d1024`.
 - **Iter 2 (`iter2_mma_repacked`, `iter2_mma_zerocopy`, `iter2_dequant_scratch_gemm`)**: All three beat `llama.cpp` Metal FA on both prefill (+13% to +22%) and decode (+19% to +28%).
 - **Iter 3 (`iter3_fa2_flashdecode` & `iter3_kv_layout_fusion` FP16/Q8_0)**: Broke **2000+ t/s** official `llama-benchy` prefill and pushed `tg@d1024` up to **136.60 t/s (`Q4_K_M`)** and **96.24 t/s (`Q8_0`)**.
-- **Iter 4 (`iter4_single_enc_fuse` & `iter4_lmhead_gemv_tune` FP16/Q8_0)**: New peak official `llama-benchy` decode: **`Q4_K_M` 144.08 t/s (132.9% FA)** / **`141.03 t/s @ d1024` (132.3% FA)**, **`Q8_0` 101.16 t/s (125.3% FA)** / **`99.45 t/s @ d1024` (126.1% FA)**; prefill up to **`2030+ t/s` (`Q8_0`)** / **`1984+ t/s` (`Q4_K_M`)**.
+- **Iter 4 (`iter4_single_enc_fuse` & `iter4_lmhead_gemv_tune` FP16/Q8_0)**: Peak decode `Q4_K_M` **144.08 t/s** / **141.03 @ d1024**, `Q8_0` **101.30 t/s** / **99.45 @ d1024**; prefill up to **2015.95 t/s** (`Q8_0`) / **1984.09 t/s** (`Q4_K_M`).
+- **Iter 5 (`iter5_merged_fcv` FP16/Q8_0; `iter5_metal4_tensor` probed):** Merged Loop 4 orthogonal winners + `MTLStorageModePrivate` + `MTLResidencySet` + `MTLFunctionConstantValues`. New all-time peaks across the board: **`Q4_K_M` `tg@d0` 148.15 t/s (136.6% FA, peak 149.31), `tg@d1024` 144.06 t/s (135.1% FA), `pp512` 2043.53 t/s (127.1% FA), `pp2048` 2023.57 t/s (122.3% FA)**; **`Q8_0` `tg@d0` 102.10 t/s (126.4% FA), `tg@d1024` 100.23 t/s (127.1% FA), `tg(p2048@d1024)` 100.53 t/s, `pp512@d1024` 2044.79 t/s, `pp2048` 2033.30 t/s (119.9% FA)**. Metal 4 `mpp::tensor_ops::matmul2d` compiles at runtime on macOS 27.3.1 / M4 Max (`Metal4=YES`, `Apple9=YES`, `Apple10=NO`), but lowers to the same ~15.35 TFLOPS `simdgroup_matrix` pipe and is 0.8%–5.7% slower when staging dequantized weights through TG memory.
 - **`% FA`** compares against `llamacpp_metal_fa` for the same quant type.

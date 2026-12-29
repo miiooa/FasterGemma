@@ -8,14 +8,14 @@ Pure custom Metal C++/Obj-C++ engine with runtime-compiled MSL (no Xcode / `xcru
 
 | Metric | Quant | `llama.cpp` Metal FA | Baseline | Best FasterGemma | vs `llama.cpp` FA | Variant |
 |:---|:---|---:|---:|---:|---:|:---|
-| **`pp512`** | `Q4_K_M` | 1608.37 t/s | 122.33 t/s | **1998.12 t/s** | **+24.2%** | `iter3_fa2_flashdecode` |
-| **`pp2048`** | `Q4_K_M` | 1654.21 t/s | — | **1990.81 t/s** | **+20.3%** | `iter3_kv_headmajor_fp16` |
-| **`tg128@d0`** | `Q4_K_M` | 108.45 t/s | 33.24 t/s | **144.08 t/s** | **+32.9%** | `iter4_lmhead_gemv_tune` (q8 KV) |
-| **`tg128@d1024`** | `Q4_K_M` | 106.62 t/s | 22.75 t/s | **141.03 t/s** | **+32.3%** | `iter4_lmhead_gemv_tune` (q8 KV) |
-| **`pp512`** | `Q8_0` | 1634.33 t/s | 69.76 t/s | **2015.95 t/s** | **+23.4%** | `iter4_lmhead_gemv_tune` (fp16 KV) |
-| **`pp2048`** | `Q8_0` | 1695.79 t/s | — | **2027.62 t/s** | **+19.6%** | `iter3_kv_headmajor_fp16` |
-| **`tg128@d0`** | `Q8_0` | 80.75 t/s | 33.13 t/s | **101.30 t/s** | **+25.4%** | `iter4_lmhead_gemv_tune` (fp16 KV) |
-| **`tg128@d1024`** | `Q8_0` | 78.87 t/s | 22.75 t/s | **99.45 t/s** | **+26.1%** | `iter4_lmhead_gemv_tune` (q8 KV) |
+| **`pp512`** | `Q4_K_M` | 1608.37 t/s | 122.33 t/s | **2043.53 t/s** | **+27.1%** | `iter5_merged_fcv` (q8 KV) |
+| **`pp2048`** | `Q4_K_M` | 1654.21 t/s | — | **2023.57 t/s** | **+22.3%** | `iter5_merged_fcv` (fp16 KV) |
+| **`tg128@d0`** | `Q4_K_M` | 108.45 t/s | 33.24 t/s | **148.15 t/s** | **+36.6%** | `iter5_merged_fcv` (fp16 KV) |
+| **`tg128@d1024`** | `Q4_K_M` | 106.62 t/s | 22.75 t/s | **144.06 t/s** | **+35.1%** | `iter5_merged_fcv` (fp16 KV) |
+| **`pp512`** | `Q8_0` | 1634.33 t/s | 69.76 t/s | **2033.07 t/s** | **+24.4%** | `iter5_merged_fcv` (fp16 KV) |
+| **`pp2048`** | `Q8_0` | 1695.79 t/s | — | **2033.30 t/s** | **+19.9%** | `iter5_merged_fcv` (fp16 KV) |
+| **`tg128@d0`** | `Q8_0` | 80.75 t/s | 33.13 t/s | **102.10 t/s** | **+26.4%** | `iter5_merged_fcv` (q8 KV) |
+| **`tg128@d1024`** | `Q8_0` | 78.87 t/s | 22.75 t/s | **100.23 t/s** | **+27.1%** | `iter5_merged_fcv` (q8 KV) |
 
 See the full engineering report, `llama.cpp` 4-backend matrix (`Metal+FA`, `Metal-noFA`, `CPU Accelerate`, `CPU KleidiAI SME2`), roofline analysis, and iteration-by-iteration breakdown in **[`targets/apple-m4-max/BENCHMARK_REPORT.md`](targets/apple-m4-max/BENCHMARK_REPORT.md)**.
 
@@ -41,9 +41,9 @@ FasterGemma/
 │       ├── BENCHMARK_REPORT.md
 │       ├── engine/
 │       │   ├── baseline/     # Initial verified pure-Metal engine
-│       │   └── champion/     # Promoted best engine (iter4_lmhead_gemv_tune)
-│       ├── variants/         # All 9 optimization experiments (iter1_* .. iter4_*)
-│       └── results/          # All 32 llama-benchy JSONs, baselines & progress.md
+│       │   └── champion/     # Promoted best engine (iter5_merged_fcv)
+│       ├── variants/         # All 11 optimization experiments (iter1_* .. iter5_*)
+│       └── results/          # All 36 llama-benchy JSONs, baselines & progress.md
 ├── pyproject.toml            # Local uv environment (cmake, ninja, hf-hub, llama-benchy)
 └── uv.lock
 ```
